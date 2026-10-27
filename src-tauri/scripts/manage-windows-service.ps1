@@ -211,6 +211,22 @@ function Restore-ServiceOwnedFiles {
         }
     }
 }
+function Test-DefaultProfileCopy([IO.FileInfo]$File, [string]$Relative) {
+    # SCM initializes a service profile from Windows' configured Default user
+    # template. Image vendors may add ordinary files there (for example CI
+    # tool configuration). A byte-identical copy is generated scaffolding;
+    # changed/unrecognized payload and model formats remain protected.
+    if($File.Extension -match '^\.(?:gguf|safetensors|bin|pt|pth|onnx|pkl)$' -or $File.Length -gt 67108864) { return $false }
+    $default=(Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -Name Default -ErrorAction Stop).Default
+    $default=[Environment]::ExpandEnvironmentVariables([string]$default)
+    if(-not $default -or -not [IO.Path]::IsPathRooted($default)) { return $false }
+    $original=Join-Path $default $Relative
+    if(-not (Test-Path -LiteralPath $original -PathType Leaf)) { return $false }
+    Assert-PlainPath $original
+    $source=Get-Item -Force -LiteralPath $original
+    if($source.Length -ne $File.Length) { return $false }
+    return (Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash
+}
 function Remove-ServiceProfile {
     # SCM can create a profile for its virtual account, but it is not a SAM
     # user account. Use Windows' profile provider only for this exact private
@@ -255,7 +271,7 @@ function Remove-ServiceProfile {
                 if ($entry.PSIsContainer) { $pending.Enqueue($entry.FullName); continue }
                 # Generated registry hives/logs are OS scaffolding, not model
                 # data. Any unfamiliar payload remains untouched.
-                if ($relative -notmatch '^(?:NTUSER\.INI|NTUSER\.DAT(?:\.LOG[12]?)?|NTUSER\.DAT\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms)|AppData\\Local\\Microsoft\\Windows\\UsrClass\.dat(?:\.LOG[12]?|\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms))?)$') { throw "The runner profile contains files that may be user data; all files were preserved: $($entry.FullName)" }
+                if ($relative -notmatch '^(?:NTUSER\.INI|NTUSER\.DAT(?:\.LOG[12]?)?|NTUSER\.DAT\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms)|AppData\\Local\\Microsoft\\Windows\\UsrClass\.dat(?:\.LOG[12]?|\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms))?)$' -and -not (Test-DefaultProfileCopy $entry $relative)) { throw "The runner profile contains files that may be user data; all files were preserved: $($entry.FullName)" }
             }
         }
     }

@@ -203,6 +203,18 @@ try {
     $crashedJournal=Join-Path $data ('service/windows-acl-journal.json.'+[Guid]::NewGuid().ToString('N')+'.tmp')
     $unmanagedData=Join-Path $data 'service/preserve-user-file.txt'
     foreach($path in @($crashedRequest,$crashedJournal,$unmanagedData)) { [IO.File]::WriteAllText($path, 'preserve unrelated data; remove only app artifacts') }
+    # Unknown non-model payload is not generated Windows scaffolding even
+    # when it resides in the exact virtual-account profile. Refusal after SCM
+    # deletion must preserve it and a retryable journal, not silently succeed.
+    $profileBeforeRemoval=Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'"
+    if(-not $profileBeforeRemoval) { throw 'The started native fixture did not create a service profile' }
+    $profilePayload=Join-Path $profileBeforeRemoval.LocalPath 'llama-deck-user-note.txt'
+    [IO.File]::WriteAllText($profilePayload, 'preserve unfamiliar profile payload')
+    $profileBlocked=$false
+    try { Manage remove } catch { $profileBlocked=$true }
+    if(-not $profileBlocked -or [IO.File]::ReadAllText($profilePayload) -ne 'preserve unfamiliar profile payload' -or -not (Test-Path -LiteralPath $journalPath)) { throw 'Unknown service-profile data was deleted or cleanup was not kept retryable' }
+    if(-not (Test-Path -LiteralPath $sourceSentinel) -or -not (Test-Path -LiteralPath $oldSentinel)) { throw 'Refused profile cleanup affected model data' }
+    [IO.File]::Delete($profilePayload) # Remove only our intentional test payload.
     Manage remove
     if (Test-Path -LiteralPath $crashedRequest) { throw 'An interrupted app request file was retained' }
     if (Test-Path -LiteralPath $crashedJournal) { throw 'An interrupted app journal transaction was retained' }
