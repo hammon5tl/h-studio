@@ -216,7 +216,7 @@ function Test-DefaultProfileCopy([IO.FileInfo]$File, [string]$Relative) {
     # template. Image vendors may add ordinary files there (for example CI
     # tool configuration). A byte-identical copy is generated scaffolding;
     # changed/unrecognized payload and model formats remain protected.
-    if($File.Extension -match '^\.(?:gguf|safetensors|bin|pt|pth|onnx|pkl)$' -or $File.Length -gt 67108864) { return $false }
+    if($File.Extension -match '^\.(?:gguf|safetensors|bin|pt|pth|onnx|pkl)$') { return $false }
     $default=(Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -Name Default -ErrorAction Stop).Default
     $default=[Environment]::ExpandEnvironmentVariables([string]$default)
     if(-not $default -or -not [IO.Path]::IsPathRooted($default)) { return $false }
