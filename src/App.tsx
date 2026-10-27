@@ -39,7 +39,12 @@ import { Sessions } from "./Sessions";
 import { Discover } from "./Discover";
 import { ProfileEditor, newProfile, CONTEXT_PRESETS } from "./ProfileEditor";
 import { RunnerControls } from "./RunnerControls";
-import { bootStartupBlockedReason, runnerControlState } from "./lib/runnerControls";
+import {
+  bootStartupBlockedReason,
+  DESKTOP_STARTUP_FIELDS as STARTUP_FIELDS,
+  hasDesktopStartupDraft,
+  runnerControlState,
+} from "./lib/runnerControls";
 import "./styles.css";
 type Page =
   | "overview"
@@ -56,12 +61,6 @@ const NAV: { id: Page; label: string; icon: IconName }[] = [
   { id: "sessions", label: "Activity", icon: "activity" },
   { id: "connections", label: "Connections", icon: "plug" },
 ];
-const STARTUP_FIELDS = [
-  "appAutostart",
-  "startMinimized",
-  "runnerAutostart",
-  "closeToTray",
-] as const;
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 function normalizedSettings(value: Settings): Settings {
   return {
@@ -378,6 +377,7 @@ export default function App() {
     running,
     transitioning,
     busy: !!busy.service || !!busy.settings || !!busy.runner,
+    startupDirty: hasDesktopStartupDraft(settings, settingsDraft),
     environmentReason: bootLoginStartupReason,
   });
   const configReason = !settingsReady

@@ -1,9 +1,40 @@
 # Validation
 
-## Native services, 27 October 2026
+## Optional startup service, 27 October 2026
 
-The runner lifecycle now uses an installed native service on Linux, macOS and
-Windows. There is no desktop inference fallback. Shared framed commands,
+The desktop now runs inference as the current user without installing a system
+service. Only explicitly enabling **Runner before login** installs the native
+service. Disabling it removes the integration and restores the previous desktop
+startup preferences. Ordinary Stop preserves the installed integration.
+
+Validation of this iteration includes:
+
+- 49 frontend tests, TypeScript checks and a production frontend build.
+- 70 macOS Rust tests (four opt-in tests skipped) and Clippy with warnings denied.
+- 65 Linux Rust tests (five opt-in tests skipped) and Clippy with warnings denied
+  in an isolated staging tree on Linux.
+- 130 sandboxed Linux helper scenarios and five macOS helper cleanup scenarios.
+- Browser fixtures exercise normal Start/Stop without installation, boot switch
+  locking during activity, service error isolation, the combined header controls
+  and LAN endpoint spacing.
+- Filesystem fixtures verify cleanup of known IPC and installer artifacts while
+  retaining model sentinels, unknown files and symlinks. Mode changes are blocked
+  in the backend while inference is active, as well as in the interface.
+
+Native Windows validation is tracked in the branch CI. It exercises actual SCM
+Start/Stop and virtual-account file access, exact ACL rollback, historical model
+paths, ownership restoration, operation serialization and profile cleanup.
+Earlier permission-only checks did not detect Windows keeping the profile loaded
+after Stop, so they are not evidence of complete profile removal. Final native
+results are recorded below when verified.
+
+## Native-service architecture before the optional-service redesign
+
+The following section records validation of the preceding architecture; its
+mandatory installation model has been superseded by the optional mode above.
+
+That runner lifecycle used an installed native service on Linux, macOS and
+Windows without a desktop inference fallback. Shared framed commands,
 inference supervision and shutdown are exercised by the existing control tests;
 native modules own OS registration and peer authentication.
 

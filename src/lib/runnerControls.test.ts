@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { runnerControlState } from "./runnerControls";
+import {
+  bootStartupBlockedReason,
+  DESKTOP_STARTUP_FIELDS,
+  hasDesktopStartupDraft,
+  runnerControlState,
+} from "./runnerControls";
+import { DEFAULT_SETTINGS } from "./bridge";
 import type { AppSnapshot } from "./types";
 
 const runner = (state: string, active = false): AppSnapshot["runner"] => ({
@@ -39,8 +45,6 @@ describe("runner service controls", () => {
   });
 });
 
-import { bootStartupBlockedReason } from "./runnerControls";
-
 const startup = {
   native: true,
   settingsReady: true,
@@ -67,6 +71,35 @@ describe("boot startup controls", () => {
       expect(bootStartupBlockedReason({ ...startup, ...state })).toMatch(/Stop the runner/);
     }
     expect(bootStartupBlockedReason({ ...startup, busy: true })).toMatch(/Wait/);
+  });
+
+  it("protects unsaved desktop startup choices from the immediate boot override", () => {
+    const saved = { ...DEFAULT_SETTINGS };
+    for (const field of DESKTOP_STARTUP_FIELDS) {
+      const draft = { ...saved, [field]: !saved[field] };
+      expect(bootStartupBlockedReason({
+        ...startup,
+        startupDirty: hasDesktopStartupDraft(saved, draft),
+      })).toBe("Save or cancel startup changes first.");
+    }
+    expect(bootStartupBlockedReason({
+      ...startup,
+      startupDirty: hasDesktopStartupDraft(saved, { ...saved }),
+    })).toBeUndefined();
+  });
+
+  it("keeps boot mode available with unrelated unsaved settings", () => {
+    const saved = { ...DEFAULT_SETTINGS };
+    const draft = {
+      ...saved,
+      contextSize: saved.contextSize * 2,
+      downloadDirectory: "/tmp/new-models",
+      lanAccess: { ...saved.lanAccess, enabled: !saved.lanAccess.enabled },
+    };
+    expect(bootStartupBlockedReason({
+      ...startup,
+      startupDirty: hasDesktopStartupDraft(saved, draft),
+    })).toBeUndefined();
   });
 
   it("limits failed service discovery to the boot switch", () => {

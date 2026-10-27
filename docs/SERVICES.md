@@ -12,6 +12,11 @@ OS service, using the operating system's authorization dialog. Installation
 leaves inference stopped. Subsequent Start/Stop actions control that same service
 without administrator approval; the desktop never starts a second engine.
 
+**Stop** only stops inference and its service process. It retains the installed
+service, its permissions and the Windows virtual-account profile for the next
+Start. Removing those resources belongs to disabling before-login startup or
+explicitly uninstalling the service, not to ordinary Start/Stop.
+
 | Platform | Before-login service | Runner identity | Runtime control |
 | --- | --- | --- | --- |
 | Linux | systemd | Your normal user | Scoped PolicyKit permissions and a private Unix socket |

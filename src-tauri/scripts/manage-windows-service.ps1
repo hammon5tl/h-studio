@@ -234,13 +234,29 @@ function Remove-ServiceProfile {
         if ($full.Equals($profilePath, [StringComparison]::OrdinalIgnoreCase) -or $full.StartsWith($profilePath+'\', [StringComparison]::OrdinalIgnoreCase)) { throw "A model or data path uses the runner's Windows profile; it was preserved: $profilePath" }
     }
     if (Test-Path -LiteralPath $profilePath) {
-        foreach ($entry in Get-ChildItem -Force -Recurse -LiteralPath $profilePath) {
-            Assert-PlainPath $entry.FullName
-            if ($entry.PSIsContainer) { continue }
-            $relative = $entry.FullName.Substring($profilePath.Length+1)
-            # These are generated registry hives/logs, not model/application
-            # data. Unknown payload is retained rather than guessed disposable.
-            if ($relative -notmatch '^(?:NTUSER\.INI|NTUSER\.DAT(?:\.LOG[12]?)?|NTUSER\.DAT\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms)|AppData\\Local\\Microsoft\\Windows\\UsrClass\.dat(?:\.LOG[12]?|\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms))?)$') { throw "The runner's Windows profile contains files that may be user data; all files were preserved: $profilePath" }
+        $pending=New-Object 'Collections.Generic.Queue[string]'
+        $pending.Enqueue($profilePath)
+        while($pending.Count -gt 0) {
+            foreach ($entry in Get-ChildItem -Force -LiteralPath $pending.Dequeue()) {
+                $relative=$entry.FullName.Substring($profilePath.Length+1)
+                if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    # Default Windows profiles include compatibility junctions
+                    # such as Application Data -> AppData/Roaming. Accept only
+                    # known scaffold names pointing within this exact private
+                    # profile, and never traverse the link during validation.
+                    if($entry.LinkType -ne 'Junction' -or $relative -notmatch '^(?:Application Data|Cookies|Local Settings|My Documents|NetHood|PrintHood|Recent|SendTo|Start Menu|Templates|AppData\\Local\\(?:Application Data|History|Temporary Internet Files)|Documents\\(?:My Music|My Pictures|My Videos))$' -or @($entry.Target).Count -ne 1) { throw "The runner profile contains an unfamiliar link; its files were preserved: $($entry.FullName)" }
+                    $target=[string]@($entry.Target)[0]
+                    if($target.StartsWith('\??\') -or $target.StartsWith('\\?\')) { $target=$target.Substring(4) }
+                    $target=[IO.Path]::GetFullPath($target).TrimEnd('\')
+                    if(-not $target.StartsWith($profilePath+'\', [StringComparison]::OrdinalIgnoreCase)) { throw "The runner profile links to data outside its directory; all files were preserved: $($entry.FullName)" }
+                    continue
+                }
+                Assert-PlainPath $entry.FullName
+                if ($entry.PSIsContainer) { $pending.Enqueue($entry.FullName); continue }
+                # Generated registry hives/logs are OS scaffolding, not model
+                # data. Any unfamiliar payload remains untouched.
+                if ($relative -notmatch '^(?:NTUSER\.INI|NTUSER\.DAT(?:\.LOG[12]?)?|NTUSER\.DAT\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms)|AppData\\Local\\Microsoft\\Windows\\UsrClass\.dat(?:\.LOG[12]?|\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms))?)$') { throw "The runner profile contains files that may be user data; all files were preserved: $($entry.FullName)" }
+            }
         }
     }
     if($profile.Loaded) {
