@@ -169,7 +169,7 @@ public static class LlamaDeckOwnershipRestore {
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr value);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool LookupPrivilegeValue(string system, string name, out Luid value);
-    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegUnLoadKey(IntPtr root, string path);
+    [DllImport("userenv.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool DeleteProfile(string sid, string path, string computer);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool all, ref Privilege value, uint size, IntPtr previous, IntPtr returned);
     public static void Enable() {
         IntPtr token;
@@ -185,10 +185,12 @@ public static class LlamaDeckOwnershipRestore {
             }
         } finally {CloseHandle(token);}
     }
-    public static void Unload(string sid) {
-        if(!System.Text.RegularExpressions.Regex.IsMatch(sid, "^S-1-5-80-(?:[0-9]+-){4}[0-9]+(?:_Classes)?$")) throw new ArgumentException("Invalid private service hive");
-        int error=RegUnLoadKey(new IntPtr(unchecked((int)0x80000003)), sid);
-        if(error != 0 && error != 2) throw new Win32Exception(error, "Windows could not release the stopped runner's private service profile");
+    public static void DeletePrivateProfile(string sid, string path) {
+        if(!System.Text.RegularExpressions.Regex.IsMatch(sid, "^S-1-5-80-(?:[0-9]+-){4}[0-9]+$")) throw new ArgumentException("Invalid private service profile");
+        if(!DeleteProfile(sid, path, null)) {
+            int error=Marshal.GetLastWin32Error();
+            throw new Win32Exception(error, "Windows could not delete the stopped runner's private service profile (Win32 " + error + ": " + new Win32Exception(error).Message + ")");
+        }
     }
 }
 '@
@@ -339,23 +341,22 @@ function Remove-ServiceProfile {
             }
         }
     }
-    if($profile.Loaded) {
-        # Windows can cache a service's hive after SCM deletion. Only unload
-        # our exact private SID after confirming no live process still uses it.
-        # RegUnLoadKey is the supported non-force API: Windows refuses if other
-        # handles require the hive; never kill processes or close their handles.
-        foreach($process in Get-CimInstance Win32_Process) {
-            $owner=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction SilentlyContinue
-            if($owner.ReturnValue -eq 0 -and $owner.Sid -eq $serviceSid) { throw 'A runner service process is still exiting. Wait and retry removal; all profile files were preserved' }
-        }
-        Enable-OwnershipRestore
-        [LlamaDeckOwnershipRestore]::Unload($serviceSid+'_Classes')
-        [LlamaDeckOwnershipRestore]::Unload($serviceSid)
-        $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop
-        if(-not $profile) { return }
+    # SCM may keep a profile marked Loaded after its service was deleted. Use
+    # the documented profile lifecycle API directly; that flag is diagnostic,
+    # not a reason to manipulate registry handles owned by Windows. Never force
+    # an unload or close another process' handles when Windows refuses removal.
+    foreach($process in Get-CimInstance Win32_Process) {
+        $owner=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+        if($owner.ReturnValue -eq 0 -and $owner.Sid -eq $serviceSid) { throw 'A runner service process is still exiting. Wait and retry removal; all profile files were preserved' }
     }
-    Remove-CimInstance -InputObject $profile
-    if (Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop) { throw 'Windows did not confirm removal of the generated runner profile' }
+    Enable-OwnershipRestore
+    try { [LlamaDeckOwnershipRestore]::DeletePrivateProfile($serviceSid,$profilePath) }
+    catch { throw "Private runner profile cleanup is incomplete (Loaded=$($profile.Loaded), RefCount=$($profile.RefCount)). $($_.Exception.Message). Its permission journal was retained for a safe retry" }
+    if ((Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop) -or
+        (Test-Path -LiteralPath $profilePath) -or
+        (Test-Path -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$serviceSid") -or
+        (Test-Path -LiteralPath "Registry::HKEY_USERS\$serviceSid") -or
+        (Test-Path -LiteralPath "Registry::HKEY_USERS\${serviceSid}_Classes")) { throw 'Windows did not confirm complete removal of the generated runner profile; its permission journal was retained for a safe retry' }
 }
 function Get-ServiceSid([string]$Name) {
     $output = & "$env:SystemRoot\System32\sc.exe" showsid $Name
