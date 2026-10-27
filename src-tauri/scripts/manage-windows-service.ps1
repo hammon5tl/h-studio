@@ -9,41 +9,193 @@ function Invoke-Sc([string[]]$ScArguments) {
     $output = & "$env:SystemRoot\System32\sc.exe" @ScArguments 2>&1
     if ($LASTEXITCODE -ne 0) { throw ($output -join "`n") }
 }
+# The journal records only rights added for this installation's virtual SID.
+# It never stores or restores another account's ACL, ownership or inheritance.
+# Write-ahead entries make interrupted setup/removal safe to retry, and retain
+# paths removed from the model configuration until their grants are cleaned up.
+function Assert-PlainPath([string]$Path) {
+    if (-not [IO.Path]::IsPathRooted($Path) -or $Path -match '["\r\n]' -or $Path.StartsWith('\\')) { throw 'Runner permission paths must be local absolute paths' }
+    $pathItem = Get-Item -Force -LiteralPath $Path -ErrorAction SilentlyContinue
+    if (-not $pathItem) { return }
+    while ($pathItem) {
+        if ($pathItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Runner permission paths must not cross Windows reparse points: $Path" }
+        $parent = [IO.Path]::GetDirectoryName($pathItem.FullName.TrimEnd('\'))
+        if (-not $parent -or $parent -eq $pathItem.FullName) { break }
+        $pathItem = Get-Item -Force -LiteralPath $parent -ErrorAction Stop
+    }
+}
+function Get-GrantMasks($Acl, [string]$Sid) {
+    $masks = @{}
+    foreach ($rule in $Acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference.Value -ne $Sid -or $rule.AccessControlType -ne 'Allow') { continue }
+        $key = '{0}:{1}' -f [int]$rule.InheritanceFlags, [int]$rule.PropagationFlags
+        $masks[$key] = [int64]$masks[$key] -bor [int64]$rule.FileSystemRights
+    }
+    return $masks
+}
+function New-Journal {
+    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=@() }
+}
+function Read-Journal {
+    Assert-PlainPath $journalPath
+    if (-not (Test-Path -LiteralPath $journalPath)) { return New-Journal }
+    if ((Get-Item -LiteralPath $journalPath).Length -gt 2097152) { throw 'Runner permission journal is too large; existing permissions were retained' }
+    $value = [IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
+    if ($value.version -ne 1 -or $value.name -ne $name -or $value.ownerSid -ne $ownerSid -or $value.serviceSid -ne $serviceSid -or @($value.grants).Count -gt 16384) { throw 'Runner permission journal identity is invalid; existing permissions were retained' }
+    $grants = @()
+    foreach ($entry in @($value.grants)) {
+        if (-not $entry.path -or $entry.inheritance -notin @(0,1,2,3) -or $entry.propagation -notin @(0,1,2,3) -or [int64]$entry.mask -le 0 -or [int64]$entry.mask -gt 2032127 -or [int64]$entry.after -lt 0 -or [int64]$entry.after -gt 2032127) { throw 'Runner permission journal entry is invalid; existing permissions were retained' }
+        $grants += @{ path=[string]$entry.path; inheritance=[int]$entry.inheritance; propagation=[int]$entry.propagation; mask=[int64]$entry.mask; after=[int64]$entry.after }
+    }
+    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=$grants }
+}
+function Save-Journal {
+    Assert-PlainPath ([IO.Path]::GetDirectoryName($journalPath))
+    if (-not (Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($journalPath)))) { throw 'The app must prepare its private service folder before installing before-login startup' }
+    $temporary = $journalPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($script:journal | ConvertTo-Json -Depth 8 -Compress))
+        $stream = New-Object IO.FileStream($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough)
+        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        if (Test-Path -LiteralPath $journalPath) { [IO.File]::Replace($temporary, $journalPath, [NullString]::Value) } else { [IO.File]::Move($temporary, $journalPath) }
+    } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -Force -LiteralPath $temporary } }
+}
 function Add-PathAccess([string]$Path, [string]$Sid, [string]$Permission) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
+    Assert-PlainPath $Path
     $item = Get-Item -Force -LiteralPath $Path
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Service paths must not be Windows reparse points: $Path" }
     $acl = Get-Acl -LiteralPath $Path
     $identity = New-Object Security.Principal.SecurityIdentifier($Sid)
     $needed = [Security.AccessControl.FileSystemRights]$Permission
-    # Start never rewrites an installation ACL already granting the requested
-    # rights. In particular a standard user cannot rewrite Program Files ACLs.
+    # Do not rewrite existing Program Files or administrator-managed ACLs on
+    # ordinary Start when the account already has the required access.
     foreach ($existingRule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         $inheritedByChildren = -not $item.PSIsContainer -or (($existingRule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit') -eq [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit')
         if ($existingRule.IdentityReference.Value -eq $Sid -and $existingRule.AccessControlType -eq 'Allow' -and (($existingRule.FileSystemRights -band $needed) -eq $needed) -and $inheritedByChildren) { return }
     }
     if ($Permission -eq 'Modify' -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $ownerSid) { throw "Choose a writable data/download folder owned by your Windows account: $Path" }
-    if ($item.PSIsContainer) {
-        $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity, $Permission, 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-    } else {
-        $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity, $Permission, 'Allow')
+    $before = Get-GrantMasks $acl $Sid
+    if ($item.PSIsContainer) { $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity, $Permission, 'ContainerInherit,ObjectInherit', 'None', 'Allow') }
+    else { $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity, $Permission, 'Allow') }
+    # AddAccessRule preserves preexisting explicit grants for this SID. The old
+    # SetAccessRule replaced them and made exact uninstall restoration impossible.
+    $acl.AddAccessRule($rule)
+    $after = Get-GrantMasks $acl $Sid
+    foreach ($key in $after.Keys) {
+        $added = [int64]$after[$key] -band (-bnot [int64]$before[$key])
+        if ($added -eq 0) { continue }
+        $flags = $key.Split(':')
+        $script:journal.grants += @{ path=$item.FullName; inheritance=[int]$flags[0]; propagation=[int]$flags[1]; mask=$added; after=[int64]$after[$key] }
     }
-    $acl.SetAccessRule($rule)
+    Save-Journal
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
+function Undo-RecordedGrant($Entry) {
+    if (-not (Test-Path -LiteralPath $Entry.path)) { return }
+    Assert-PlainPath $Entry.path
+    $acl = Get-Acl -LiteralPath $Entry.path
+    $descriptor = New-Object Security.AccessControl.RawSecurityDescriptor($acl.GetSecurityDescriptorBinaryForm(), 0)
+    $rawFlags = 0
+    if ($Entry.inheritance -band 1) { $rawFlags = $rawFlags -bor 2 }
+    if ($Entry.inheritance -band 2) { $rawFlags = $rawFlags -bor 1 }
+    if ($Entry.propagation -band 1) { $rawFlags = $rawFlags -bor 4 }
+    if ($Entry.propagation -band 2) { $rawFlags = $rawFlags -bor 8 }
+    for ($index=$descriptor.DiscretionaryAcl.Count-1; $index -ge 0; $index--) {
+        $ace=$descriptor.DiscretionaryAcl[$index]
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.SecurityIdentifier.Value -ne $serviceSid -or $ace.AceQualifier -ne 'AccessAllowed' -or [int]$ace.AceFlags -ne $rawFlags) { continue }
+        # A raw ACE keeps its precise remaining mask: FileSystemAccessRule's
+        # constructor otherwise silently adds Synchronize even during removal.
+        $mask = [int64]$ace.AccessMask -band (-bnot [int64]$Entry.mask)
+        # A later manually added Allow mask can coalesce with ours. Preserve
+        # its Synchronize bit when a new non-app right proves that mutation;
+        # ordinary uninstall still restores an original raw mask exactly.
+        if ($Entry.after -gt 0 -and ($ace.AccessMask -band (-bnot [int64]$Entry.after)) -ne 0 -and ($ace.AccessMask -band 1048576) -ne 0) { $mask=$mask -bor 1048576 }
+        if ($mask -eq 0) { $descriptor.DiscretionaryAcl.RemoveAce($index) } else { $ace.AccessMask=[int]$mask }
+    }
+    $bytes=New-Object byte[] $descriptor.BinaryLength
+    $descriptor.GetBinaryForm($bytes, 0)
+    $acl.SetSecurityDescriptorBinaryForm($bytes, [Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -LiteralPath $Entry.path -AclObject $acl
+}
+function Undo-Journal {
+    while (@($script:journal.grants).Count -gt 0) {
+        $last = $script:journal.grants.Count - 1
+        Undo-RecordedGrant $script:journal.grants[$last]
+        if ($last -eq 0) { $script:journal.grants=@() } else { $script:journal.grants=@($script:journal.grants[0..($last-1)]) }
+        Save-Journal
+    }
+}
+function Add-LegacyCleanup([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Assert-PlainPath $Path
+    $acl = Get-Acl -LiteralPath $Path
+    foreach ($rule in $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference.Value -eq $serviceSid -and $rule.AccessControlType -eq 'Allow') {
+            # Releases before the journal used this deterministic, app-specific
+            # SID exclusively. Restrict migration to explicit grants on the
+            # known app/data/model paths, never other users or inherited ACLs.
+            $script:journal.grants += @{ path=(Get-Item -LiteralPath $Path).FullName; inheritance=[int]$rule.InheritanceFlags; propagation=[int]$rule.PropagationFlags; mask=[int64]$rule.FileSystemRights; after=[int64]$rule.FileSystemRights }
+        }
+    }
+}
+function Remove-ServiceProfile {
+    # SCM can create a profile for its virtual account, but it is not a SAM
+    # user account. Use Windows' profile provider only for this exact private
+    # service SID, never delete a similarly named user or an arbitrary folder.
+    $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop
+    if (-not $profile) { return }
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ($profile.Loaded -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 150
+        $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop
+        if (-not $profile) { return }
+    }
+    if ($profile.Loaded) { throw 'Windows has not released the runner service profile yet. Wait briefly and turn off before-login startup again; its files were preserved' }
+    $profilePath = [IO.Path]::GetFullPath([string]$profile.LocalPath).TrimEnd('\')
+    $expected = [IO.Path]::GetFullPath((Join-Path "$env:SystemRoot\ServiceProfiles" $name)).TrimEnd('\')
+    if (-not $profilePath.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { throw "The runner's Windows profile uses an unexpected location; it was preserved: $profilePath" }
+    Assert-PlainPath $profilePath
+    $protected = @($data, [string]$request.resources, [string]$request.executable) + @($request.readPaths) + @($request.writePaths) + @($script:journal.grants | ForEach-Object { $_.path })
+    foreach ($path in $protected) {
+        if (-not $path) { continue }
+        $full = [IO.Path]::GetFullPath([string]$path).TrimEnd('\')
+        if ($full.Equals($profilePath, [StringComparison]::OrdinalIgnoreCase) -or $full.StartsWith($profilePath+'\', [StringComparison]::OrdinalIgnoreCase)) { throw "A model or data path uses the runner's Windows profile; it was preserved: $profilePath" }
+    }
+    if (Test-Path -LiteralPath $profilePath) {
+        foreach ($entry in Get-ChildItem -Force -Recurse -LiteralPath $profilePath) {
+            Assert-PlainPath $entry.FullName
+            if ($entry.PSIsContainer) { continue }
+            $relative = $entry.FullName.Substring($profilePath.Length+1)
+            # These are generated registry hives/logs, not model/application
+            # data. Unknown payload is retained rather than guessed disposable.
+            if ($relative -notmatch '^(?:NTUSER\.DAT(?:\.LOG[12]?)?|NTUSER\.DAT\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms)|AppData\\Local\\Microsoft\\Windows\\UsrClass\.dat(?:\.LOG[12]?|\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms))?)$') { throw "The runner's Windows profile contains files that may be user data; all files were preserved: $profilePath" }
+        }
+    }
+    Remove-CimInstance -InputObject $profile
+    if (Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop) { throw 'Windows did not confirm removal of the generated runner profile' }
+}
 function Get-ServiceSid([string]$Name) {
-    return (New-Object Security.Principal.NTAccount("NT SERVICE\$Name")).Translate([Security.Principal.SecurityIdentifier]).Value
+    $output = & "$env:SystemRoot\System32\sc.exe" showsid $Name
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the app-specific Windows service identity' }
+    $match = [Regex]::Match(($output -join "`n"), 'S-1-5-80-(?:[0-9]+-){4}[0-9]+')
+    if (-not $match.Success) { throw 'Windows returned an invalid service identity' }
+    return $match.Value
 }
 $name = [string]$request.name
 if ($name -notmatch '^LlamaDeck-[a-f0-9]{24}$') { throw 'Invalid Llama Deck service identity' }
 $ownerSid = [string]$request.ownerSid
 if ($ownerSid -notmatch '^S-1-5-21-(\d+-){3}\d+$' -and $ownerSid -notmatch '^S-1-12-1-(\d+-){3}\d+$') { throw 'The controller must be a local, domain or Microsoft Entra user account' }
 $action = [string]$request.action
+$data = [string]$request.dataDir
+Assert-PlainPath $data
+$journalPath = Join-Path $data 'service/windows-acl-journal.json'
 $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+$serviceSid = Get-ServiceSid $name
+$journalExisted = Test-Path -LiteralPath $journalPath
+$script:journal = Read-Journal
 if ($action -eq 'access') {
-    if (-not $service) { throw 'Install the runner service before granting its model access' }
-    $serviceSid = Get-ServiceSid $name
-    Add-PathAccess ([string]$request.dataDir) $serviceSid 'Modify'
+    if (-not $service) { throw 'Install before-login startup before granting its model access' }
+    Add-PathAccess $data $serviceSid 'Modify'
     Add-PathAccess ([string]$request.resources) $serviceSid 'ReadAndExecute'
     Add-PathAccess ([string]$request.executable) $serviceSid 'ReadAndExecute'
     foreach ($path in $request.readPaths) { Add-PathAccess ([string]$path) $serviceSid 'ReadAndExecute' }
@@ -53,9 +205,32 @@ if ($action -eq 'access') {
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw 'Windows administrator approval is required for this service configuration change' }
 if ($action -eq 'remove') {
+    $wasInstalled=[bool]$service
     if ($service) {
+        $native = Get-CimInstance Win32_Service -Filter "Name='$name'"
+        if ($native.StartName -ne "NT SERVICE\$name") { throw 'Refusing to remove a service that uses a different Windows account' }
         if ($service.Status -ne 'Stopped') { Stop-Service -Name $name -Force; $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) }
-        Invoke-Sc -ScArguments @('delete', $name)
+        $service.Dispose(); $service=$null
+    }
+    if (-not $journalExisted -and $wasInstalled) {
+        foreach ($path in @($data, [string]$request.resources, [string]$request.executable, [IO.Path]::GetDirectoryName([string]$request.executable)) + @($request.readPaths) + @($request.writePaths)) { Add-LegacyCleanup ([string]$path) }
+        if ($script:journal.grants.Count -gt 0) { Save-Journal }
+    }
+    Remove-ServiceProfile
+    # Cleanup precedes DeleteService: if a protected path cannot be restored,
+    # the app retains a discoverable installation and can retry the same switch.
+    Undo-Journal
+    $remaining = Get-Service -Name $name -ErrorAction SilentlyContinue
+    if ($remaining) { $remaining.Dispose(); Invoke-Sc -ScArguments @('delete', $name) }
+    if (Test-Path -LiteralPath $journalPath) { Remove-Item -Force -LiteralPath $journalPath }
+    # Interrupted GUI shutdown may have left fixed-format helper/request files.
+    # Only these app-owned ephemeral artifacts are eligible, never model/data
+    # files or arbitrary contents of the service/data directory.
+    foreach ($artifact in Get-ChildItem -Force -LiteralPath ([IO.Path]::GetDirectoryName($journalPath))) {
+        if ($artifact.Name -match '^windows-(?:helper-[0-9a-f-]{36}\.ps1|request-[0-9a-f-]{36}\.json|result-[0-9a-f-]{36}\.txt)$' -and -not $artifact.PSIsContainer) {
+            Assert-PlainPath $artifact.FullName
+            Remove-Item -Force -LiteralPath $artifact.FullName
+        }
     }
     exit 0
 }
@@ -81,6 +256,17 @@ $created = $false
 $existing = $null
 $previousSddl = $null
 $previousPrivileges = $null
+# Even an installation whose paths already grant this SID needs an empty
+# journal: its removal must not mistake those preexisting grants for legacy ones.
+if (-not $journalExisted) {
+    if ($service) {
+        $legacy = Get-CimInstance Win32_Service -Filter "Name='$name'"
+        if ($legacy.StartName -ne $account) { throw 'Refusing to adopt a service with a different account' }
+        foreach ($path in @($data, $resources, $exe, [IO.Path]::GetDirectoryName($exe)) + @($request.readPaths) + @($request.writePaths)) { Add-LegacyCleanup ([string]$path) }
+    }
+    Save-Journal
+}
+$initialGrantCount = $script:journal.grants.Count
 try {
     if ($service) {
         $existing = Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -139,14 +325,25 @@ public static class LlamaDeckServiceInstaller {
     # The Windows loader must also traverse the executable directory and read
     # runtime DLLs next to the app; no write permission is granted there.
     Add-PathAccess ([IO.Path]::GetDirectoryName($exe)) $serviceSid 'ReadAndExecute'
+    if ($request.enabled) { Invoke-Sc -ScArguments @('config', $name, 'start=', 'auto') }
 } catch {
     $originalError = $_
     try {
         if ($created) {
+            Undo-Journal
             Invoke-Sc -ScArguments @('delete', $name)
+            if (Test-Path -LiteralPath $journalPath) { Remove-Item -Force -LiteralPath $journalPath }
         } elseif ($existing -and $previousSddl -and $previousPrivileges) {
+            while ($script:journal.grants.Count -gt $initialGrantCount) {
+                $last=$script:journal.grants.Count-1
+                Undo-RecordedGrant $script:journal.grants[$last]
+                if ($last -eq 0) { $script:journal.grants=@() } else { $script:journal.grants=@($script:journal.grants[0..($last-1)]) }
+                Save-Journal
+            }
             $restored = Invoke-CimMethod -InputObject $existing -MethodName Change -Arguments @{ PathName = $existing.PathName; StartName = $existing.StartName }
             if ($restored.ReturnValue -ne 0) { throw "Cannot restore the previous runner image (code $($restored.ReturnValue))" }
+            $previousStart = if ($existing.StartMode -eq 'Auto') { 'auto' } elseif ($existing.StartMode -eq 'Disabled') { 'disabled' } else { 'demand' }
+            Invoke-Sc -ScArguments @('config', $name, 'start=', $previousStart)
             Invoke-Sc -ScArguments @('privs', $name, $previousPrivileges)
             Invoke-Sc -ScArguments @('sdset', $name, $previousSddl)
         }

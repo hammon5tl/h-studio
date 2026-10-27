@@ -62,8 +62,6 @@ export const api = {
   rotateRemoteKey: () => call<string>("rotate_remote_key"),
   getSystemServiceStatus: () =>
     call<SystemServiceStatus>("system_service_status"),
-  prepareRunnerService: () =>
-    call<SystemServiceStatus>("prepare_runner_service"),
   uninstallRunnerService: () =>
     call<SystemServiceStatus>("uninstall_runner_service"),
   installSystemService: (enabled: boolean) =>

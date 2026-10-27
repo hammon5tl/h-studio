@@ -13,6 +13,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows-service-cleanup:
+    name: Check Windows permission cleanup
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify native service ACL ownership and removal
+        shell: pwsh
+        run: ./scripts/tests/test-windows-service.ps1 -PermissionsOnly
   desktop:
     name: Check ${{ matrix.id }}
     strategy:
@@ -43,6 +52,9 @@ jobs:
       - name: Verify service installer rollback without administrator access
         if: runner.os == 'Linux'
         run: python3 scripts/tests/test-system-service-helper.py
+      - name: Verify macOS service removal without administrator access
+        if: runner.os == 'macOS'
+        run: python3 scripts/tests/test-macos-service-cleanup.py
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         timeout-minutes: 12

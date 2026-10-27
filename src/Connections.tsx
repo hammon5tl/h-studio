@@ -143,6 +143,7 @@ export function Connections({
                     : "Enable HTTPS inference and configure the hostname or IP address clients will use."
                 }
                 action={<Button onClick={onOpenSettings}>Open Settings</Button>}
+                className="connection-endpoint-content"
               >
                 <CopyField
                   label="Base URL · include /v1"

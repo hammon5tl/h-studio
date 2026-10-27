@@ -101,3 +101,14 @@
   margin-top: 14px;
 }
 .connections-layout .step-copy { flex: 1; min-width: 0; }
+
+/* One spacing rhythm for endpoint copy, notices and explanatory text. */
+.connection-endpoint-content > .locked-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.connection-endpoint-content > .locked-content > * {
+  margin-top: 0;
+  margin-bottom: 0;
+}

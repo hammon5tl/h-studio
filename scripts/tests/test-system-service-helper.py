@@ -99,6 +99,12 @@ elif name == "rm":
         else: path.unlink(missing_ok=True)
         mutated("rm", path)
         if path.name == "io.llamadeck.service.boot-501.policy": fail_once("remove-policy")
+elif name == "rmdir":
+    assert args[0] == "--"
+    for path in operands(args[1:]):
+        try: path.rmdir()
+        except OSError: sys.exit(1)
+        mutated("rmdir", path)
 elif name == "mktemp":
     assert args[0] == "-d" and len(args) == 2; template = inside(args[1]); assert template.name.endswith("XXXXXX")
     print(tempfile.mkdtemp(prefix=template.name[:-6], dir=template.parent))
@@ -150,7 +156,7 @@ else: raise AssertionError(("Unexpected mock", name, args))
 def exercise(sandbox: Path) -> list[dict]:
     commands = sandbox / "commands"
     commands.mkdir()
-    for name in ("id", "getent", "stat", "flock", "realpath", "install", "cp", "mv", "rm", "mktemp", "cmp", "systemctl", "timeout"):
+    for name in ("id", "getent", "stat", "flock", "realpath", "install", "cp", "mv", "rm", "rmdir", "mktemp", "cmp", "systemctl", "timeout"):
         command = commands / name
         command.write_text(f"#!{sys.executable}\n" + textwrap.dedent(MOCK))
         command.chmod(0o755)
@@ -390,9 +396,21 @@ if(ask('io.llamadeck.service.boot-501','another',{program})!==undefined) throw E
         assert not final["active"] and final["enabled"] == "disabled"
         assert (data.read_bytes(), data.stat().st_mtime_ns) == sentinel
         assert not any(call[0] == "start" for call in final["calls"])
+        assert not (item.directory / "locks").exists()
+        assert not (item.directory / "helpers").exists()
         item.set_state(calls=[], mutations=[])
         final = item.run(operation="remove")
         assert not any(call[0] in ("start", "stop", "enable", "disable", "daemon-reload") for call in final["calls"])
+
+    item = Scenario("remove-preserves-other-users-and-unknown-files")
+    item.run()
+    foreign_helper = item.directory / "helpers/boot-502"
+    foreign_lock = item.directory / "locks/install-502.lock"
+    unknown_helper = item.directory / "helpers/keep-user-file"
+    for path in (foreign_helper, foreign_lock, unknown_helper): path.write_bytes(b"preserve this")
+    item.run(operation="remove")
+    assert not (item.directory / "locks/install-501.lock").exists()
+    assert all(path.read_bytes() == b"preserve this" for path in (foreign_helper, foreign_lock, unknown_helper))
 
     item = Scenario("remove-both-persistent-runtime-links", previous=True, enabled="enabled", active=True)
     item.run()

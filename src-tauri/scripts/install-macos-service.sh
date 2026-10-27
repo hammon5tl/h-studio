@@ -59,6 +59,15 @@ secure_plist() {
 if [[ -e $plist || -L $plist ]]; then
   secure_plist || { echo 'An existing launchd file is not a protected Llama Deck service.' >&2; exit 2; }
 fi
+if [[ $mode == remove ]]; then
+  for logfile in "$log_directory/launchd.log" "$log_directory/launchd-error.log"; do
+    if [[ -e $logfile || -L $logfile ]]; then
+      if [[ ! -f $logfile || -L $logfile || $(/usr/bin/stat -f %u "$logfile") != 0 ]]; then
+        echo "An unexpected runner log prevents safe service removal: $logfile" >&2; exit 2
+      fi
+    fi
+  done
+fi
 before_loaded=false
 before_active=false
 description=$(/bin/launchctl print "$job" 2>/dev/null) && before_loaded=true || true
@@ -69,10 +78,6 @@ fi
 if [[ $mode == prepare && $before_active == true ]]; then
   echo 'Stop the runner in Llama Deck before repairing its service installation.' >&2; exit 2
 fi
-if [[ $mode == remove && ! -e $plist && $before_loaded == false ]]; then
-  exit 0
-fi
-
 # A kernel file lock serializes authorization transactions and is released even
 # after a crash/SIGKILL; a persistent directory lock would strand future setup.
 lock="$activation_directory/install.lock"
@@ -120,6 +125,23 @@ finish() {
     fi
   fi
   if [[ $result != 75 ]]; then /bin/rm -rf "$transaction"; fi
+  if [[ $result == 0 && $mode == remove ]]; then
+    # These exact files belong to the fixed, root-protected integration. Do
+    # not recursively remove either directory: unknown files are not ours.
+    for logfile in "$log_directory/launchd.log" "$log_directory/launchd-error.log"; do
+      if [[ -e $logfile || -L $logfile ]]; then
+        if [[ -f $logfile && ! -L $logfile && $(/usr/bin/stat -f %u "$logfile") == 0 ]]; then
+          /bin/rm -f "$logfile" || result=1
+        else
+          echo "An unexpected file was retained during service removal: $logfile" >&2
+          result=1
+        fi
+      fi
+    done
+    /bin/rm -f "$lock" || result=1
+    /bin/rmdir "$activation_directory" 2>/dev/null || true
+    /bin/rmdir "$log_directory" 2>/dev/null || true
+  fi
   exit "$result"
 }
 trap finish EXIT

@@ -1,6 +1,7 @@
 //! Windows Service Control Manager integration. The runner is an actual SCM
 //! service under its own passwordless, restricted virtual account. The desktop
-//! controls that service; it never launches a second, in-process runner.
+//! controls that service only while startup before login is enabled. Otherwise
+//! inference belongs to the ordinary desktop process, without administration.
 use super::control::{
     self, read_frame, write_frame, ControlState, Reply, Request, IPC_VERSION, REQUEST_LIMIT,
     REQUEST_TIMEOUT, RESPONSE_LIMIT,
@@ -421,12 +422,38 @@ async fn manage(
     file.sync_all().await.map_err(|error| error.to_string())?;
     drop(file);
     let _request_file = RequestFile(request_path.clone());
-    // The request is an ordinary JSON file, so adding many model directories
-    // never exceeds Windows' command-line size limit. Only its base64-encoded
-    // path enters the fixed PowerShell program; no user text becomes shell code.
-    let path =
-        base64::engine::general_purpose::STANDARD.encode(request_path.to_string_lossy().as_bytes());
-    let body = format!("$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{path}')); $r=[Convert]::ToBase64String([IO.File]::ReadAllBytes($p)); & {{ {SERVICE_SCRIPT} }} -RequestBase64 $r");
+    // Keep the elevated command short even as the audited management script
+    // grows. Read the helper once, authenticate its exact compiled-in SHA-256,
+    // then execute those same bytes; a replaced temporary file cannot inject
+    // privileged code between verification and invocation.
+    let script_path = directory.join(format!("windows-helper-{}.ps1", uuid::Uuid::new_v4()));
+    let mut script_file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&script_path)
+        .await
+        .map_err(|error| error.to_string())?;
+    let _script_file = RequestFile(script_path.clone());
+    script_file
+        .write_all(SERVICE_SCRIPT.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    script_file
+        .sync_all()
+        .await
+        .map_err(|error| error.to_string())?;
+    drop(script_file);
+    let encode_path = |path: &Path| {
+        base64::engine::general_purpose::STANDARD.encode(path.to_string_lossy().as_bytes())
+    };
+    let path = encode_path(&request_path);
+    let script = encode_path(&script_path);
+    let diagnostic_path = directory.join(format!("windows-result-{}.txt", uuid::Uuid::new_v4()));
+    let diagnostic = encode_path(&diagnostic_path);
+    let _diagnostic_file = RequestFile(diagnostic_path.clone());
+    let digest = Sha256::digest(SERVICE_SCRIPT.as_bytes());
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let body = format!("$ErrorActionPreference='Stop'; $o=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{diagnostic}')); try {{ $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{path}')); $s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{script}')); $b=[IO.File]::ReadAllBytes($s); $h=[Security.Cryptography.SHA256]::Create(); $d=[BitConverter]::ToString($h.ComputeHash($b)).Replace('-','').ToLowerInvariant(); if($d -ne '{digest}'){{throw 'Runner helper verification failed'}}; $r=[Convert]::ToBase64String([IO.File]::ReadAllBytes($p)); & ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($b))) -RequestBase64 $r }} catch {{ try {{ $e=[Text.Encoding]::UTF8.GetBytes($_.Exception.Message); $f=[IO.File]::Open($o,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None); try {{$f.Write($e,0,[Math]::Min($e.Length,131072));$f.Flush($true)}} finally {{$f.Dispose()}} }} catch {{ }}; exit 1 }}");
     let encoded = encode_powershell(&body);
     if encoded.len() > 30000 {
         return Err(
@@ -450,7 +477,15 @@ async fn manage(
                     return Err(error.to_string());
                 }
             };
-        (code, String::new())
+        let details = match tokio::fs::metadata(&diagnostic_path).await {
+            Ok(metadata) if metadata.is_file() && metadata.len() <= 128 * 1024 => {
+                tokio::fs::read_to_string(&diagnostic_path)
+                    .await
+                    .unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        (code, details)
     } else {
         let mut command = tokio::process::Command::new(powershell);
         command.args([
@@ -565,6 +600,44 @@ pub(super) async fn prepare(state: CoreState) -> Result<SystemServiceStatus, Str
     reconcile(&state, status.enabled).await?;
     state.gui_service_uncertain.store(false, Ordering::Release);
     Ok(status)
+}
+/// A first before-login enable configures the account, ACLs and automatic
+/// startup in one native UAC transaction. Opening the desktop never calls it.
+pub(super) async fn enable_before_login(state: CoreState) -> Result<SystemServiceStatus, String> {
+    let status = system_status(&state.data_dir).await;
+    if status.installed && status.control_ready {
+        return install(state, true).await;
+    }
+    if status.active {
+        return Err("Stop the runner before enabling startup before login".into());
+    }
+    ensure_owner_settings(&state).await?;
+    let previous = state.settings_snapshot()?;
+    let mut configuration = previous.clone();
+    configuration.runner_before_login = true;
+    configuration.app_autostart = true;
+    configuration.start_minimized = true;
+    configuration.runner_autostart = true;
+    configuration.close_to_tray = true;
+    persist(&state, configuration).await?;
+    if let Err(error) = manage(&state, "install", true, true).await {
+        if !state.gui_service_uncertain.load(Ordering::Acquire) {
+            return Err(match persist(&state, previous).await {
+                Ok(()) => error,
+                Err(restore) => {
+                    format!("{error}. Could not restore startup preferences: {restore}")
+                }
+            });
+        }
+        return Err(error);
+    }
+    let actual = system_status(&state.data_dir).await;
+    if !actual.installed || !actual.control_ready || !actual.enabled {
+        state.gui_service_uncertain.store(true, Ordering::Release);
+        return Err("Windows did not confirm before-login startup. Check its setting before starting inference; models and data were retained.".into());
+    }
+    state.gui_service_uncertain.store(false, Ordering::Release);
+    Ok(actual)
 }
 pub(super) async fn install(
     state: CoreState,

@@ -38,9 +38,8 @@ import { Connections } from "./Connections";
 import { Sessions } from "./Sessions";
 import { Discover } from "./Discover";
 import { ProfileEditor, newProfile, CONTEXT_PRESETS } from "./ProfileEditor";
-import { RunnerSetup } from "./RunnerSetup";
-import { serviceSetupPhase } from "./lib/serviceSetup";
-import { runnerControlState } from "./lib/runnerControls";
+import { RunnerControls } from "./RunnerControls";
+import { bootStartupBlockedReason, runnerControlState } from "./lib/runnerControls";
 import "./styles.css";
 type Page =
   | "overview"
@@ -95,6 +94,7 @@ export default function App() {
   const [profileModelPath, setProfileModelPath] = useState("");
   const [settingsReady, setSettingsReady] = useState(!native);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
+  const [runnerOperation, setRunnerOperation] = useState<"starting" | "stopping" | null>(null);
   const pending = useRef(new Set<string>());
   const snapshotPending = useRef(false);
   const serviceStatusRequest = useRef(0);
@@ -124,10 +124,6 @@ export default function App() {
   const [serviceStatusError, setServiceStatusError] = useState<string | null>(
     null,
   );
-  const [serviceInstallError, setServiceInstallError] = useState<string | null>(
-    null,
-  );
-  const [servicePreparing, setServicePreparing] = useState(false);
   const [confirmServiceRemoval, setConfirmServiceRemoval] = useState(false);
   const [serviceRemoving, setServiceRemoving] = useState(false);
   const [serviceRemovalError, setServiceRemovalError] = useState<string | null>(null);
@@ -171,7 +167,6 @@ export default function App() {
         })
         .catch((error) => {
           if (request !== serviceStatusRequest.current) return;
-          setServiceStatus(null);
           setServiceStatusError(message(error));
         })
         .finally(() => {
@@ -183,46 +178,6 @@ export default function App() {
       }),
     ]);
   }, [native]);
-  const prepareService = async () => {
-    if (pending.current.has("service")) return;
-    pending.current.add("service");
-    setBusy((value) => ({ ...value, service: true }));
-    setServicePreparing(true);
-    setServiceInstallError(null);
-    // Discard any status request that began before installation.
-    ++serviceStatusRequest.current;
-    setServiceStatusChecking(false);
-    try {
-      const status = await api.prepareRunnerService();
-      if (
-        status.setupRequired &&
-        (!status.installed || !status.controlReady)
-      ) {
-        ++serviceStatusRequest.current;
-        setServiceStatus(status);
-        setServiceStatusError(null);
-        setServiceInstallError(
-          status.reason ||
-            "Setup could not be verified. Try installing the service again.",
-        );
-        return;
-      }
-      // Installation can reconcile startup settings with an existing service.
-      // Read them before exposing controls that could otherwise show old values.
-      const updated = await api.getSettings();
-      adoptSettings(updated, true);
-      ++serviceStatusRequest.current;
-      setServiceStatus(status);
-      setServiceStatusError(null);
-      void refresh();
-    } catch (error) {
-      setServiceInstallError(message(error));
-    } finally {
-      pending.current.delete("service");
-      setBusy((value) => ({ ...value, service: false }));
-      setServicePreparing(false);
-    }
-  };
   const adoptSettings = (
     incoming: Settings,
     reset = false,
@@ -285,7 +240,7 @@ export default function App() {
       ++serviceStatusRequest.current;
       setServiceStatus(status);
       setServiceStatusError(null);
-      setServiceInstallError(warning);
+      if (warning) notify(warning, true);
       setConfirmServiceRemoval(false);
       setDetail(null);
       setConfirmModelDelete(false);
@@ -345,6 +300,7 @@ export default function App() {
       return;
     }
     if (key === "runner") {
+      setRunnerOperation(running ? "stopping" : "starting");
       healthEpoch.current++;
       automaticHealthSignatures.current = {};
       setAccessHealth({});
@@ -360,7 +316,10 @@ export default function App() {
     } finally {
       // A failed engine start can leave its service alive and retrying. Refresh
       // its owner even on failure so Stop remains available in the app.
-      if (key === "runner") await refreshServices();
+      if (key === "runner") {
+        await refreshServices();
+        setRunnerOperation(null);
+      }
       pending.current.delete(key);
       setBusy((v) => ({ ...v, [key]: false }));
     }
@@ -383,7 +342,7 @@ export default function App() {
     runner,
     serviceStatus,
   );
-  const runtimeLocked = running || transitioning || !!busy.service;
+  const runtimeLocked = running || transitioning || !!busy.runner || !!busy.service;
   useEffect(() => {
     healthEpoch.current++;
     automaticHealthSignatures.current = {};
@@ -410,6 +369,17 @@ export default function App() {
     import.meta.env.DEV && !settings.runnerBeforeLogin && !settings.appAutostart
       ? "Configure desktop startup from a locally built native app. Development mode cannot register itself at login."
       : undefined;
+  const bootStartupReason = bootStartupBlockedReason({
+    native,
+    settingsReady,
+    service: serviceStatus,
+    checking: serviceStatusChecking,
+    error: serviceStatusError,
+    running,
+    transitioning,
+    busy: !!busy.service || !!busy.settings || !!busy.runner,
+    environmentReason: bootLoginStartupReason,
+  });
   const configReason = !settingsReady
     ? "Settings are loading."
     : busy.settings
@@ -419,6 +389,8 @@ export default function App() {
     ? "Save or cancel your unsaved settings before uninstalling the runner service."
     : !settingsReady
       ? "Settings are loading."
+      : running
+        ? "Stop the runner before removing its system service."
       : transitioning || !!busy.runner || !!busy.service || !!busy.settings
         ? "Wait for the current runner or settings operation to finish."
         : undefined;
@@ -706,31 +678,6 @@ export default function App() {
   const filtered = library.filter((m) =>
     (m.name + " " + m.path).toLowerCase().includes(filter.toLowerCase()),
   );
-  const setupPhase = serviceRemoving || confirmServiceRemoval
-    ? "ready"
-    : servicePreparing
-    ? "install"
-    : serviceSetupPhase(
-        native,
-        serviceStatus,
-        serviceStatusChecking,
-        serviceStatusError,
-      );
-  if (setupPhase !== "ready") {
-    return (
-      <RunnerSetup
-        phase={setupPhase}
-        installed={serviceStatus?.installed ?? false}
-        supported={serviceStatus?.supported ?? false}
-        reason={serviceStatus?.reason}
-        error={serviceStatusError || serviceInstallError || serviceStatus?.warning}
-        busy={!!busy.service}
-        checking={serviceStatusChecking}
-        onInstall={() => void prepareService()}
-        onRetry={() => void refreshServices()}
-      />
-    );
-  }
   return (
     <div className="app">
       <aside className="sidebar">
@@ -805,22 +752,27 @@ export default function App() {
             </strong>
           </div>
           <div className="topbar-right">
-            <div className={`connection-pill ${runnerReady ? "" : "offline"}`}>
-              <span className={`dot ${runnerReady ? "" : "gray"}`} />
-              {runnerReady ? "Runner online" : runnerState}
-            </div>
-            <ControlHint
-              reason={native ? "Refresh runtime status" : nativeReason}
-            >
-              <button
-                className="icon-button"
-                onClick={() => void refresh()}
-                disabled={!native}
-                aria-label="Refresh status"
-              >
-                <Icon name="refresh" />
-              </button>
-            </ControlHint>
+            <RunnerControls
+              runner={runner}
+              service={serviceStatus}
+              native={native}
+              busy={!!busy.runner}
+              operation={runnerOperation}
+              blockedReason={
+                busy.service
+                  ? "The boot startup setting is changing."
+                  : busy.settings
+                    ? "Wait for the settings operation to finish."
+                    : !settingsReady
+                      ? "Settings are loading."
+                      : undefined
+              }
+              onToggle={runnerAction}
+              onRefresh={() => {
+                void refresh();
+                void refreshServices();
+              }}
+            />
             <button
               className="icon-button"
               onClick={() => navigate("settings")}
@@ -847,31 +799,7 @@ export default function App() {
               <PageHeading
                 title="Overview"
                 description="Runner status, model activity and system utilization."
-              >
-                <Button
-                  icon={running ? "stop" : "play"}
-                  variant={running ? "" : "primary"}
-                  busy={!!busy.runner}
-                  disabled={
-                    !native ||
-                    transitioning ||
-                    !!busy.settings ||
-                    !!busy.service
-                  }
-                  disabledReason={
-                    !native
-                      ? nativeReason
-                      : transitioning
-                        ? "The runner is changing state."
-                        : busy.service
-                          ? "The boot startup setting is changing."
-                          : "Wait for the settings operation to finish."
-                  }
-                  onClick={runnerAction}
-                >
-                  {running ? "Stop runner" : "Start runner"}
-                </Button>
-              </PageHeading>
+              />
               <div className="grid stats">
                 <StatCard
                   label="Generation rate"
@@ -1591,28 +1519,13 @@ export default function App() {
                 <Panel title="Desktop startup" icon="sun">
                   <Setting
                     title="Runner before login"
-                    description="Start the runner at boot, before desktop login. This switch applies immediately; it does not start or stop the runner now. Your system asks for approval only when needed. Encrypted disks still need their boot passphrase."
+                    description="Install a system service to start the runner before desktop login. Turning this off removes the service and returns to the app-managed runner. Applies immediately and requires system approval. Encrypted disks still need their boot passphrase."
                   >
                     <Switch
                       label="Runner before login"
                       checked={settings.runnerBeforeLogin}
-                      disabled={
-                        !native ||
-                        !serviceStatus?.supported ||
-                        !!bootLoginStartupReason ||
-                        !!busy.service ||
-                        !!busy.settings ||
-                        !!busy.runner
-                      }
-                      disabledReason={
-                        !native
-                          ? nativeReason
-                          : !serviceStatus?.supported
-                            ? serviceStatus?.reason ||
-                              "Runner service setup is unavailable on this system."
-                            : bootLoginStartupReason ||
-                              "Wait for the current startup or runner operation to finish."
-                      }
+                      disabled={!!bootStartupReason}
+                      disabledReason={bootStartupReason}
                       onChange={() => {
                         const enabled = !settingsRef.current.runnerBeforeLogin;
                         void action(
@@ -1792,6 +1705,21 @@ export default function App() {
                       }
                     />
                   </Setting>
+                  {(serviceStatusError || serviceStatus?.warning) && (
+                    <div className="startup-status-note">
+                      <Notice tone="warning">
+                        {serviceStatusError || serviceStatus?.warning}
+                        <Button
+                          small
+                          icon="refresh"
+                          busy={serviceStatusChecking}
+                          onClick={() => void refreshServices()}
+                        >
+                          Check service status
+                        </Button>
+                      </Notice>
+                    </div>
+                  )}
                 </Panel>
                 <LockedSection {...lockProps}>
                   <Panel title="Inference defaults" icon="cpu">
@@ -2438,11 +2366,11 @@ export default function App() {
                     </div>
                   </Panel>
                 </LockedSection>
-                {native && serviceStatus?.setupRequired && serviceStatus.installed && (
+                {native && serviceStatus?.installed && (
                   <Panel title="Danger zone" icon="alert" className="danger-zone">
                     <Setting
                       title="Uninstall runner service"
-                      description="Remove the runner service and its startup before login. Your models, settings and downloads stay on this computer."
+                      description="Remove the system service, its startup entries and its permissions. The app-managed runner remains available. Models, settings and downloads are kept."
                     >
                       <Button
                         icon="trash"
@@ -2482,7 +2410,7 @@ export default function App() {
         <div className={`service-removal-modal ${serviceRemoving ? "is-busy" : ""}`}>
           <Modal
             title="Uninstall runner service?"
-            description="The runner will stop, including any active model requests."
+            description="Remove startup before login and return to the app-managed runner."
             onClose={() => {
               if (!serviceRemoving) setConfirmServiceRemoval(false);
             }}
@@ -2513,8 +2441,8 @@ export default function App() {
                 login. Your models, saved settings and downloads are kept.
               </p>
               <p>
-                You will need to install the service again in Llama Deck before
-                you can run models. Your system may ask you to approve removal.
+                You can still start and stop the runner from the app afterward.
+                Your system may ask you to approve removal.
               </p>
               {serviceRemovalError && (
                 <Notice tone="warning">{serviceRemovalError}</Notice>

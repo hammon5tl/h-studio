@@ -26,7 +26,7 @@ const SERVICE_WARNING: &str = "Keep this app binary, its runtime resources and m
 #[serde(rename_all = "camelCase")]
 pub struct SystemServiceStatus {
     pub supported: bool,
-    /// Whether this platform uses an installed operating-system runner service.
+    /// Whether the current preference requires the boot service.
     pub setup_required: bool,
     /// Installation includes the scoped controls needed for ordinary operation.
     pub control_ready: bool,
@@ -70,7 +70,7 @@ pub async fn forward<T: DeserializeOwned>(
     }
 }
 
-/// Start the single runner, using its configured system unit when installed.
+/// Ordinary inference belongs to the desktop. Only boot mode uses an OS service.
 pub async fn start(state: CoreState) -> Result<(), String> {
     if state
         .gui_service_uncertain
@@ -85,8 +85,25 @@ pub async fn start(state: CoreState) -> Result<(), String> {
         return result;
     }
     let status = system_status(&state.data_dir).await;
-    if !status.setup_required || !status.installed || !status.control_ready {
-        return Err("Set up the runner service in Llama Deck before starting it. Open the app to complete setup.".into());
+    let boot = state.settings_snapshot()?.runner_before_login || status.enabled;
+    if !boot {
+        if status.active {
+            return Err(
+                "The system runner is still active. Stop it before starting the desktop runner."
+                    .into(),
+            );
+        }
+        let owner = state.clone();
+        tokio::task::spawn_blocking(move || owner.start_desktop_runner())
+            .await
+            .map_err(|error| error.to_string())??;
+        if let Err(error) = crate::remote::sync(&state).await {
+            state.log("error", error);
+        }
+        return Ok(());
+    }
+    if !status.installed || !status.control_ready {
+        return Err("Startup before login is enabled, but its system service is unavailable. Turn it off in Settings to use the desktop runner, or repair its setup.".into());
     }
     #[cfg(target_os = "linux")]
     {
@@ -185,6 +202,16 @@ pub async fn system_status(data_dir: &Path) -> SystemServiceStatus {
 
 pub async fn status(state: &CoreState) -> SystemServiceStatus {
     let mut status = system_status(&state.data_dir).await;
+    let before_login = state
+        .settings_snapshot()
+        .is_ok_and(|settings| settings.runner_before_login);
+    status.setup_required = before_login;
+    status.mode = if before_login || status.enabled || status.active {
+        "service"
+    } else {
+        "desktop"
+    }
+    .into();
     if state
         .gui_service_uncertain
         .load(std::sync::atomic::Ordering::Acquire)
@@ -195,7 +222,24 @@ pub async fn status(state: &CoreState) -> SystemServiceStatus {
     status
 }
 
-pub async fn remove(state: CoreState) -> Result<SystemServiceStatus, RemovalError> {
+pub async fn require_stopped(state: &CoreState) -> Result<(), String> {
+    if state.is_runner_running()
+        || state
+            .runner_transition
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        || daemon_available(&state.data_dir)
+        || system_status(&state.data_dir).await.active
+    {
+        return Err(
+            "Stop the runner before changing startup before login or removing its system service."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+async fn remove_native(state: CoreState) -> Result<SystemServiceStatus, RemovalError> {
     #[cfg(target_os = "linux")]
     {
         linux::remove(state).await
@@ -208,6 +252,40 @@ pub async fn remove(state: CoreState) -> Result<SystemServiceStatus, RemovalErro
     {
         windows::remove(state).await
     }
+}
+
+pub async fn remove(state: CoreState) -> Result<SystemServiceStatus, RemovalError> {
+    let mut result = remove_native(state.clone()).await?;
+    if result.installed
+        || daemon_available(&state.data_dir)
+        || system_status(&state.data_dir).await.active
+    {
+        state
+            .gui_service_uncertain
+            .store(true, std::sync::atomic::Ordering::Release);
+        return Err(RemovalError { message: "System service removal has not finished. Wait for the runner to exit before using desktop mode or retrying cleanup.".into(), restore_login: false });
+    }
+    #[cfg(unix)]
+    {
+        let directory = state.data_dir.clone();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || unix::cleanup_removed_integration(&directory))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+        {
+            result.warning = Some(match result.warning {
+                Some(prior) => format!("{prior}. {error}"),
+                None => error,
+            });
+        }
+    }
+    state
+        .gui_service_uncertain
+        .store(false, std::sync::atomic::Ordering::Release);
+    result.setup_required = false;
+    result.mode = "desktop".into();
+    Ok(result)
 }
 
 /// Prepare only the operating-system integration. This never starts inference.
@@ -227,6 +305,12 @@ pub async fn prepare(state: CoreState) -> Result<SystemServiceStatus, String> {
 }
 
 pub async fn install(state: CoreState, enabled: bool) -> Result<SystemServiceStatus, String> {
+    require_stopped(&state).await?;
+    if !enabled {
+        return remove(state).await.map_err(|error| error.message);
+    }
+    #[cfg(not(windows))]
+    prepare(state.clone()).await?;
     #[cfg(target_os = "linux")]
     {
         linux::install(state, enabled).await
@@ -237,7 +321,7 @@ pub async fn install(state: CoreState, enabled: bool) -> Result<SystemServiceSta
     }
     #[cfg(windows)]
     {
-        windows::install(state, enabled).await
+        windows::enable_before_login(state).await
     }
 }
 
@@ -265,6 +349,57 @@ mod unix {
     }
     fn uid() -> u32 {
         unsafe { libc::geteuid() }
+    }
+    #[cfg(unix)]
+    pub(super) fn cleanup_removed_integration(data_dir: &Path) -> Result<(), String> {
+        let directory = control_directory(data_dir);
+        let metadata = match fs::symlink_metadata(&directory) {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.uid() != uid() {
+            return Err("The system service was removed, but an unexpected private service folder was retained.".into());
+        }
+        if !shutdown_released(data_dir)? {
+            return Err(
+                "The system service was removed, but its private control channel is still in use."
+                    .into(),
+            );
+        }
+        let helper = directory.join("install-system-service.sh");
+        if let Ok(metadata) = fs::symlink_metadata(&helper) {
+            if metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == uid()
+                && metadata.len() <= 256 * 1024
+            {
+                let contents = fs::read_to_string(&helper).map_err(|error| error.to_string())?;
+                if contents.starts_with("#!/bin/bash\nset -euo pipefail\n")
+                    && contents.contains("# Llama Deck managed service; UID=$target_uid")
+                {
+                    fs::remove_file(&helper).map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        if lock_path(data_dir).exists() {
+            let lock = open_lock(data_dir, false)?;
+            fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| error.to_string())?;
+            fs::remove_file(lock_path(data_dir)).map_err(|error| error.to_string())?;
+            fs2::FileExt::unlock(&lock).map_err(|error| error.to_string())?;
+        }
+        match fs::remove_dir(&directory) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
     fn private_directory(directory: &Path) -> Result<(), String> {
         fs::create_dir_all(directory).map_err(|e| e.to_string())?;
@@ -339,17 +474,18 @@ mod unix {
         }
     }
     fn shutdown_released(data_dir: &Path) -> Result<bool, String> {
-        match fs::symlink_metadata(socket_path(data_dir)) {
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
+        let socket_exists = validate_socket(data_dir)?;
         if !lock_path(data_dir).exists() {
-            return Ok(true);
+            return Ok(!socket_exists);
         }
         let file = open_lock(data_dir, false)?;
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => {
+                // A crash may leave its socket behind. Holding the exclusive
+                // ownership lock proves no runner can still own that socket.
+                if socket_exists && validate_socket(data_dir)? {
+                    fs::remove_file(socket_path(data_dir)).map_err(|error| error.to_string())?;
+                }
                 fs2::FileExt::unlock(&file).map_err(|error| error.to_string())?;
                 Ok(true)
             }
@@ -1392,6 +1528,9 @@ mod linux {
     ) -> String {
         // A timed-out privileged child may still finish enabling boot startup.
         if uncertain {
+            state
+                .gui_service_uncertain
+                .store(true, std::sync::atomic::Ordering::Release);
             previous.runner_before_login = true;
             previous.app_autostart = true;
             previous.start_minimized = true;

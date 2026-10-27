@@ -238,6 +238,14 @@ finish() {
   else
     rm -rf -- "$transaction"
   fi
+  if [[ $status == 0 && $mode == remove ]]; then
+    # The open descriptor retains the transaction lock until this process
+    # exits. Remove only this account's lock; other users' locks/helpers and
+    # unknown files in the shared integration directories must be retained.
+    rm -f -- "$lock_directory/install-${target_uid}.lock" || status=1
+    rmdir -- "$lock_directory" 2>/dev/null || true
+    rmdir -- "${boot_path%/*}" 2>/dev/null || true
+  fi
   exit "$status"
 }
 trap finish EXIT

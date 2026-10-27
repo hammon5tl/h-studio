@@ -859,8 +859,22 @@ pub(super) async fn runner_action(state: CoreState, start: bool) -> Result<(), S
 
 pub(super) async fn remove(state: CoreState) -> Result<SystemServiceStatus, RemovalError> {
     let existing = system_status(&state.data_dir).await;
-    if !existing.installed && fs::symlink_metadata(plist_path()).is_err() {
-        return Ok(existing);
+    let system_artifacts = [
+        plist_path(),
+        activation_path()
+            .parent()
+            .expect("activation has a parent")
+            .to_path_buf(),
+        PathBuf::from(format!("/private/var/log/llama-deck-{}", uid())),
+    ]
+    .iter()
+    .any(|path| fs::symlink_metadata(path).is_ok());
+    if !existing.installed && !system_artifacts {
+        let mut result = existing;
+        if let Err(error) = cleanup_private_installation(&state.data_dir) {
+            result.warning = Some(error);
+        }
+        return Ok(result);
     }
     if let Err(mut message) = administrative_action(&state, "remove").await {
         let uncertain = state
@@ -894,11 +908,157 @@ pub(super) async fn remove(state: CoreState) -> Result<SystemServiceStatus, Remo
         result.warning = Some(format!(
             "The service was removed, but its process has not finished exiting: {error}"
         ));
+        // An exiting runner may still be executing its staged binary. Keep
+        // that cache until a subsequent removal confirms it has stopped.
+        return Ok(result);
     }
-    if let Err(error) = set_boot_enabled(&state.data_dir, false) {
-        result.warning = Some(format!("The service was removed, but its unused startup preference could not be cleared: {error}"));
+    if let Err(error) = cleanup_private_installation(&state.data_dir) {
+        result.warning = Some(error);
     }
     Ok(result)
+}
+
+/// Remove only files created for launchd integration, after its process exits.
+/// Unknown files, model weights, source trees and symlink targets are retained.
+fn cleanup_private_installation(data_dir: &Path) -> Result<(), String> {
+    let service = data_dir.join("service");
+    let metadata = match fs::symlink_metadata(&service) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "Cannot inspect the removed service's files: {error}"
+            ))
+        }
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.uid() != uid() {
+        return Err("The service was removed, but an unexpected service cache was retained".into());
+    }
+    let remove_file = |path: &Path| -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(value)
+                if value.is_file() && !value.file_type().is_symlink() && value.uid() == uid() =>
+            {
+                fs::remove_file(path)
+                    .map_err(|error| format!("Cannot remove {}: {error}", path.display()))
+            }
+            Ok(_) => Ok(()), // Never traverse a replacement or foreign file.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let current = service.join("managed-runtime");
+    match fs::symlink_metadata(&current) {
+        Ok(value) if value.file_type().is_symlink() && value.uid() == uid() => {
+            fs::remove_file(&current).map_err(|error| error.to_string())?;
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+        _ => {}
+    }
+    let generations = service.join("runtime-generations");
+    if fs::symlink_metadata(&generations).is_ok_and(|value| {
+        value.is_dir() && !value.file_type().is_symlink() && value.uid() == uid()
+    }) {
+        for entry in fs::read_dir(&generations).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if uuid::Uuid::parse_str(&entry.file_name().to_string_lossy()).is_err() {
+                continue;
+            }
+            let generation = entry.path();
+            let resources = generation.join("resources");
+            let runtimes = resources.join("runtimes");
+            let owned_directory = |path: &Path| {
+                fs::symlink_metadata(path).is_ok_and(|value| {
+                    value.is_dir() && !value.file_type().is_symlink() && value.uid() == uid()
+                })
+            };
+            if !owned_directory(&generation)
+                || !owned_directory(&resources)
+                || !owned_directory(&runtimes)
+            {
+                continue;
+            }
+            let manifest_path = runtimes.join("runtime-manifest.json");
+            let manifest = fs::symlink_metadata(&manifest_path)
+                .ok()
+                .filter(|value| {
+                    value.is_file()
+                        && !value.file_type().is_symlink()
+                        && value.uid() == uid()
+                        && value.len() <= 256 * 1024
+                })
+                .and_then(|_| fs::read(&manifest_path).ok())
+                .and_then(|value| serde_json::from_slice::<Value>(&value).ok());
+            let Some(manifest) = manifest
+                .filter(|value| value.get("platform").and_then(Value::as_str) == Some("darwin"))
+            else {
+                continue;
+            };
+            let Some(files) = manifest
+                .get("files")
+                .and_then(Value::as_object)
+                .filter(|files| !files.is_empty() && files.len() <= 1024)
+            else {
+                continue;
+            };
+            for name in files.keys() {
+                let relative = Path::new(name);
+                if relative.as_os_str().is_empty()
+                    || !relative
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    || relative
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+                {
+                    continue;
+                }
+                let destination = runtimes.join(relative);
+                let mut parent = destination.parent();
+                let mut protected = true;
+                while let Some(path) = parent {
+                    if path == runtimes {
+                        break;
+                    }
+                    if !owned_directory(path) {
+                        protected = false;
+                        break;
+                    }
+                    parent = path.parent();
+                }
+                if protected {
+                    remove_file(&destination)?;
+                    // Only empty, already inspected runtime subdirectories.
+                    let mut parent = destination.parent();
+                    while let Some(path) = parent {
+                        if path == runtimes {
+                            break;
+                        }
+                        let _ = fs::remove_dir(path);
+                        parent = path.parent();
+                    }
+                }
+            }
+            remove_file(&manifest_path)?;
+            remove_file(&generation.join("llama-deck"))?;
+            remove_file(&generation.join("source-stamp.json"))?;
+            for directory in [&runtimes, &resources, &generation] {
+                let _ = fs::remove_dir(directory);
+            }
+        }
+        let _ = fs::remove_dir(&generations);
+    }
+    for name in [
+        "run-at-boot",
+        "launchd-boot-check",
+        "install-macos-service.sh",
+    ] {
+        remove_file(&service.join(name))?;
+    }
+    // Unix IPC files are removed by their owning daemon on shutdown. Removing
+    // an empty cache is safe; a live desktop runner or unknown files keep it.
+    let _ = fs::remove_dir(&service);
+    Ok(())
 }
 
 fn launchd_should_start(boot: bool, activation: bool) -> bool {
@@ -1156,6 +1316,71 @@ mod tests {
                 .unwrap()
                 .count(),
             1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removing_private_service_cache_preserves_models_data_and_unknown_files() {
+        let (root, executable, runtime) = staged_fixture();
+        let data = root.join("data");
+        let (installed, _) = stage_runtime(&data, &executable, &runtime).unwrap();
+        let generation = fs::canonicalize(installed.parent().unwrap()).unwrap();
+        let models = data.join("models");
+        fs::create_dir_all(&models).unwrap();
+        fs::write(models.join("keep.gguf"), b"model bytes").unwrap();
+        fs::write(data.join("settings.json"), b"settings and credentials").unwrap();
+        fs::write(
+            generation.join("resources/runtimes/keep.gguf"),
+            b"user-added model",
+        )
+        .unwrap();
+        fs::write(data.join("service/keep-user-file"), b"unknown data").unwrap();
+        for name in [
+            "run-at-boot",
+            "launchd-boot-check",
+            "install-macos-service.sh",
+        ] {
+            fs::write(data.join("service").join(name), b"managed helper").unwrap();
+        }
+        cleanup_private_installation(&data).unwrap();
+        assert!(!data.join("service/managed-runtime").exists());
+        assert!(!generation.join("llama-deck").exists());
+        assert!(!generation.join("source-stamp.json").exists());
+        assert!(!generation.join("resources/runtimes/llama-server").exists());
+        assert_eq!(fs::read(models.join("keep.gguf")).unwrap(), b"model bytes");
+        assert_eq!(
+            fs::read(data.join("settings.json")).unwrap(),
+            b"settings and credentials"
+        );
+        assert_eq!(
+            fs::read(generation.join("resources/runtimes/keep.gguf")).unwrap(),
+            b"user-added model"
+        );
+        assert_eq!(
+            fs::read(data.join("service/keep-user-file")).unwrap(),
+            b"unknown data"
+        );
+        assert!(runtime.exists() && executable.exists());
+        cleanup_private_installation(&data).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn private_service_cleanup_removes_an_unmodified_generation_without_following_aliases() {
+        let (root, executable, runtime) = staged_fixture();
+        let data = root.join("data");
+        stage_runtime(&data, &executable, &runtime).unwrap();
+        cleanup_private_installation(&data).unwrap();
+        assert!(!data.join("service").exists());
+        let model_directory = root.join("private-models");
+        fs::create_dir_all(&model_directory).unwrap();
+        fs::write(model_directory.join("keep.gguf"), b"private model").unwrap();
+        std::os::unix::fs::symlink(&model_directory, data.join("service")).unwrap();
+        assert!(cleanup_private_installation(&data).is_err());
+        assert_eq!(
+            fs::read(model_directory.join("keep.gguf")).unwrap(),
+            b"private model"
         );
         fs::remove_dir_all(root).unwrap();
     }

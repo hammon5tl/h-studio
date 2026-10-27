@@ -22,6 +22,33 @@ pub struct Settings {
     pub remote_access: RemoteAccessSettings,
     pub lan_access: LanAccessSettings,
     pub runner_before_login: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_desktop_startup: Option<DesktopStartup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopStartup {
+    pub app_autostart: bool,
+    pub runner_autostart: bool,
+    pub start_minimized: bool,
+    pub close_to_tray: bool,
+}
+impl DesktopStartup {
+    pub fn capture(settings: &Settings) -> Self {
+        Self {
+            app_autostart: settings.app_autostart,
+            runner_autostart: settings.runner_autostart,
+            start_minimized: settings.start_minimized,
+            close_to_tray: settings.close_to_tray,
+        }
+    }
+    pub fn restore(&self, settings: &mut Settings) {
+        settings.app_autostart = self.app_autostart;
+        settings.runner_autostart = self.runner_autostart;
+        settings.start_minimized = self.start_minimized;
+        settings.close_to_tray = self.close_to_tray;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -169,6 +196,7 @@ impl Default for Settings {
             remote_access: RemoteAccessSettings::default(),
             lan_access: LanAccessSettings::default(),
             runner_before_login: false,
+            boot_desktop_startup: None,
         }
     }
 }

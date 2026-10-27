@@ -60,6 +60,7 @@ export interface Settings {
   remoteAccess: RemoteAccessSettings;
   lanAccess: LanAccessSettings;
   runnerBeforeLogin: boolean;
+  bootDesktopStartup?: Pick<Settings, "appAutostart" | "startMinimized" | "runnerAutostart" | "closeToTray"> | null;
 }
 export interface RemoteAccessStatus {
   running: boolean;

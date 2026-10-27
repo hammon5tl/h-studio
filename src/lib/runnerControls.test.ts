@@ -38,3 +38,47 @@ describe("runner service controls", () => {
     expect(runnerControlState(runner("stopping", true), { active: true }).transitioning).toBe(true);
   });
 });
+
+import { bootStartupBlockedReason } from "./runnerControls";
+
+const startup = {
+  native: true,
+  settingsReady: true,
+  service: { supported: true, reason: null },
+  checking: false,
+  error: null,
+  running: false,
+  transitioning: false,
+  busy: false,
+};
+
+describe("boot startup controls", () => {
+  it("allows explicit installation when the ordinary runner is stopped", () => {
+    expect(bootStartupBlockedReason(startup)).toBeUndefined();
+    expect(runnerControlState(runner("stopped"), null).running).toBe(false);
+  });
+
+  it("prevents replacing an active runner or one changing state", () => {
+    for (const state of [
+      { running: true },
+      { transitioning: true },
+      { running: true, transitioning: true },
+    ]) {
+      expect(bootStartupBlockedReason({ ...startup, ...state })).toMatch(/Stop the runner/);
+    }
+    expect(bootStartupBlockedReason({ ...startup, busy: true })).toMatch(/Wait/);
+  });
+
+  it("limits failed service discovery to the boot switch", () => {
+    expect(bootStartupBlockedReason({ ...startup, service: null, error: "Service query failed" }))
+      .toBe("Service query failed");
+    expect(bootStartupBlockedReason({ ...startup, service: null, checking: true }))
+      .toMatch(/Checking/);
+    // Neither a missing service nor its failed query invents a running runner.
+    expect(runnerControlState(runner("stopped"), null)).toEqual({
+      running: false,
+      runnerReady: false,
+      transitioning: false,
+    });
+  });
+});

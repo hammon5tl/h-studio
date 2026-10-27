@@ -190,6 +190,14 @@ impl CoreState {
     pub fn start_runner(&self) -> Result<(), String> {
         self.start_runner_checked(|_| Ok(()))
     }
+    fn start_desktop_runner(&self) -> Result<(), String> {
+        self.start_runner_checked(|settings| {
+            if settings.runner_before_login || service::daemon_available(&self.data_dir) {
+                return Err("The system runner owns inference. Stop it before switching to the desktop runner.".into());
+            }
+            Ok(())
+        })
+    }
     fn start_runner_checked(
         &self,
         check: impl FnOnce(&settings::Settings) -> Result<(), String>,
@@ -280,12 +288,12 @@ impl CoreState {
     }
     fn complete_service_removal(&self) -> Result<(), String> {
         // The stopped daemon may have saved settings after the GUI last read
-        // them. Preserve that latest document and clear only startup preferences.
+        // them. Restore desktop choices saved before enabling boot startup.
         let mut saved = settings::load(&self.data_dir.join("settings.json"))?;
         saved.runner_before_login = false;
-        saved.app_autostart = false;
-        saved.runner_autostart = false;
-        saved.start_minimized = false;
+        if let Some(previous) = saved.boot_desktop_startup.take() {
+            previous.restore(&mut saved);
+        }
         self.persist_settings(saved).map(|_| ())
     }
     pub fn scan(&self) -> Result<Vec<LocalModel>, String> {
@@ -797,6 +805,7 @@ async fn save_settings(
     // Boot startup is applied by its own immediate OS transaction, never by
     // saving an unrelated draft captured before that transaction completed.
     settings.runner_before_login = previous.runner_before_login;
+    settings.boot_desktop_startup = previous.boot_desktop_startup.clone();
     apply_startup_policy(&mut settings);
     let startup_change = login_startup_change(&previous, &settings, cfg!(debug_assertions))?;
     if let Some(enable) = startup_change {
@@ -1040,17 +1049,64 @@ async fn system_service_status(
 ) -> Result<service::SystemServiceStatus, String> {
     Ok(service::status(&state).await)
 }
-#[tauri::command]
-async fn prepare_runner_service(
-    state: State<'_, CoreState>,
-) -> Result<service::SystemServiceStatus, String> {
-    let state = state.inner().clone();
-    let _operation = state.gui_save_gate.lock().await;
-    state
-        .gui_launch_start_pending
-        .store(false, std::sync::atomic::Ordering::Release);
-    service::prepare(state.clone()).await
+async fn set_login_startup(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if app
+            .autolaunch()
+            .is_enabled()
+            .map_err(|error| error.to_string())?
+            != enabled
+        {
+            if enabled {
+                app.autolaunch().enable()
+            } else {
+                app.autolaunch().disable()
+            }
+            .map_err(|error| format!("Could not update app login startup: {error}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
+
+async fn remove_boot_service(
+    app: tauri::AppHandle,
+    state: CoreState,
+) -> Result<service::SystemServiceStatus, String> {
+    service::require_stopped(&state).await?;
+    let mut status = service::remove(state.clone())
+        .await
+        .map_err(|error| error.message)?;
+    let owner = state.clone();
+    if let Err(error) =
+        tauri::async_runtime::spawn_blocking(move || owner.complete_service_removal())
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+    {
+        // Native removal is committed. Keep ordinary mode reflected in memory;
+        // never silently reinstall it because a later preferences write failed.
+        let mut settings = state.settings_snapshot()?;
+        settings.runner_before_login = false;
+        if let Some(previous) = settings.boot_desktop_startup.take() {
+            previous.restore(&mut settings);
+        }
+        state.adopt_settings(settings)?;
+        let warning = format!("The system service was removed, but startup preferences could not be saved: {error}. Save Settings before closing the app.");
+        state.log("warning", warning.clone());
+        status.warning = Some(warning);
+    }
+    if let Err(error) = set_login_startup(app, state.settings_snapshot()?.app_autostart).await {
+        let warning = format!("The system service was removed, but the app's login entry could not be reconciled: {error}");
+        status.warning = Some(match status.warning {
+            Some(prior) => format!("{prior}. {warning}"),
+            None => warning,
+        });
+    }
+    Ok(status)
+}
+
 #[tauri::command]
 async fn uninstall_runner_service(
     app: tauri::AppHandle,
@@ -1059,69 +1115,12 @@ async fn uninstall_runner_service(
     let state = state.inner().clone();
     let _action = RunnerAction::begin(&state, false)?;
     let _operation = state.gui_save_gate.lock().await;
-    if !service::status(&state).await.setup_required {
-        return Err("This platform uses the integrated runner and has no separate runner service to uninstall".into());
-    }
     state
         .gui_launch_start_pending
         .store(false, std::sync::atomic::Ordering::Release);
-    let handle = app.clone();
-    let login_was_enabled = tauri::async_runtime::spawn_blocking(move || {
-        let enabled = handle
-            .autolaunch()
-            .is_enabled()
-            .map_err(|e| e.to_string())?;
-        if enabled {
-            handle.autolaunch().disable().map_err(|e| e.to_string())?;
-        }
-        Ok::<_, String>(enabled)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    let mut status = match service::remove(state.clone()).await {
-        Ok(status) => status,
-        Err(failure) => {
-            if failure.restore_login && login_was_enabled {
-                let restored =
-                    tauri::async_runtime::spawn_blocking(move || app.autolaunch().enable())
-                        .await
-                        .map_err(|error| error.to_string())?;
-                if let Err(error) = restored {
-                    return Err(format!(
-                        "{}. Login startup could not be restored: {error}",
-                        failure.message
-                    ));
-                }
-            }
-            return Err(failure.message);
-        }
-    };
-    if !state
-        .gui_service_uncertain
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        let owner = state.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || owner.complete_service_removal())
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
-        if let Err(error) = result {
-            let warning = format!("The runner service was removed, but startup preferences could not be saved: {error}. Login startup is disabled.");
-            state.log("warning", warning.clone());
-            status.warning = Some(warning);
-            // Reflect committed removal in memory even if its settings write
-            // fails. Do not reinstate an OS login entry after root commit.
-            if let Ok(mut settings) = state.settings_snapshot() {
-                settings.runner_before_login = false;
-                settings.app_autostart = false;
-                settings.runner_autostart = false;
-                settings.start_minimized = false;
-                let _ = state.adopt_settings(settings);
-            }
-        }
-    }
-    Ok(status)
+    remove_boot_service(app, state.clone()).await
 }
+
 #[tauri::command]
 async fn install_system_service(
     app: tauri::AppHandle,
@@ -1129,59 +1128,76 @@ async fn install_system_service(
     enabled: bool,
 ) -> Result<service::SystemServiceStatus, String> {
     let state = state.inner().clone();
+    let _action = RunnerAction::begin(&state, false)?;
     let _operation = state.gui_save_gate.lock().await;
-    if state
-        .gui_service_uncertain
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        return Err("Wait for the previous service operation to finish, then complete runner setup before changing startup".into());
+    state
+        .gui_launch_start_pending
+        .store(false, std::sync::atomic::Ordering::Release);
+    service::require_stopped(&state).await?;
+    if !enabled {
+        return remove_boot_service(app, state.clone()).await;
     }
-    if let Some(actual) =
-        service::forward::<settings::Settings>(&state.data_dir, "get_settings", json!({})).await
-    {
-        *state
-            .settings
-            .lock()
-            .map_err(|_| "Settings state unavailable")? = actual?;
-    }
+
     let previous = state.settings_snapshot()?;
     let mut next = previous.clone();
-    next.runner_before_login = enabled;
+    if !previous.runner_before_login && next.boot_desktop_startup.is_none() {
+        next.boot_desktop_startup = Some(settings::DesktopStartup::capture(&previous));
+    }
+    next.runner_before_login = true;
     apply_startup_policy(&mut next);
     let startup_change = login_startup_change(&previous, &next, cfg!(debug_assertions))?;
+    let handle = app.clone();
+    let login_was_enabled =
+        tauri::async_runtime::spawn_blocking(move || handle.autolaunch().is_enabled())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
     if let Some(enable) = startup_change {
-        let handle = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            if enable {
-                handle.autolaunch().enable()
-            } else {
-                handle.autolaunch().disable()
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Could not update login startup: {e}"))?;
+        set_login_startup(app.clone(), enable).await?;
     }
-    let result = service::install(state.clone(), enabled).await;
-    if let (Err(failure), Some(_)) = (&result, startup_change) {
-        // The installer reconciles its complete settings transaction first.
-        // Mirror that result in the OS login entry, including uncertain rollback.
-        let actual = state.settings_snapshot()?;
-        let restored = tauri::async_runtime::spawn_blocking(move || {
-            if actual.app_autostart {
-                app.autolaunch().enable()
-            } else {
-                app.autolaunch().disable()
-            }
-        })
+
+    // Save the user's ordinary startup choices before native setup reconciles
+    // its own boot flag. The native transaction still owns applying that flag.
+    let mut staged = previous.clone();
+    staged.boot_desktop_startup = next.boot_desktop_startup;
+    let owner = state.clone();
+    let result = match tauri::async_runtime::spawn_blocking(move || owner.persist_settings(staged))
         .await
-        .map_err(|e| e.to_string())?;
-        if let Err(error) = restored {
+        .map_err(|error| error.to_string())
+        .and_then(|result| result)
+    {
+        Ok(_) => service::install(state.clone(), true).await,
+        Err(error) => Err(error),
+    };
+    if let Err(failure) = result {
+        let uncertain = state
+            .gui_service_uncertain
+            .load(std::sync::atomic::Ordering::Acquire);
+        let native = service::system_status(&state.data_dir).await;
+        if !uncertain && !native.enabled {
+            let owner = state.clone();
+            if let Err(error) =
+                tauri::async_runtime::spawn_blocking(move || owner.persist_settings(previous))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result)
+            {
+                return Err(format!(
+                    "{failure}. Could not restore desktop preferences: {error}"
+                ));
+            }
+        }
+        let restore_login = if uncertain || native.enabled {
+            state.settings_snapshot()?.app_autostart
+        } else {
+            login_was_enabled
+        };
+        if let Err(error) = set_login_startup(app, restore_login).await {
             return Err(format!(
-                "{}. Login startup could not be restored: {error}",
-                failure
+                "{failure}. Could not restore app login startup: {error}"
             ));
         }
+        return Err(failure);
     }
     result
 }
@@ -1361,13 +1377,15 @@ pub fn run() {
                     _ => {}
                 }
                 let integration = service::status(&startup_state).await;
-                if integration.setup_required
+                if startup_state
+                    .settings_snapshot()
+                    .is_ok_and(|settings| settings.runner_before_login)
                     && (!integration.installed || !integration.control_ready)
                 {
                     startup_state
                         .gui_launch_start_pending
                         .store(false, std::sync::atomic::Ordering::Release);
-                    // An old minimized login entry must not hide first-run setup.
+                    // Show a boot-service error without blocking ordinary app features.
                     if let Some(window) = startup_handle.get_webview_window("main") {
                         let _ = window.show();
                         let _ = window.set_focus();
@@ -1452,7 +1470,6 @@ pub fn run() {
             reveal_remote_key,
             rotate_remote_key,
             system_service_status,
-            prepare_runner_service,
             uninstall_runner_service,
             install_system_service
         ]);
@@ -1483,11 +1500,12 @@ mod core_tests {
     use super::*;
 
     #[test]
-    fn service_removal_preserves_latest_disk_settings_and_only_clears_startup() {
+    fn service_removal_preserves_latest_data_and_restores_desktop_startup_choices() {
         let root =
             std::env::temp_dir().join(format!("ld-remove-settings-{}", uuid::Uuid::new_v4()));
         let state = CoreState::new(root.clone(), root.join("resources")).unwrap();
         let mut before = state.settings_snapshot().unwrap();
+        before.boot_desktop_startup = Some(settings::DesktopStartup::capture(&before));
         before.runner_before_login = true;
         let before = state.persist_settings(before).unwrap();
         let mut daemon_saved = before.clone();
@@ -1500,6 +1518,7 @@ mod core_tests {
         expected.app_autostart = false;
         expected.runner_autostart = false;
         expected.start_minimized = false;
+        expected.boot_desktop_startup = None;
         assert!(expected.close_to_tray);
         assert_eq!(state.settings_snapshot().unwrap(), expected);
         assert_eq!(
@@ -1507,6 +1526,70 @@ mod core_tests {
             expected
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_service_removal_preserves_existing_desktop_choices() {
+        let root = std::env::temp_dir().join(format!("ld-remove-legacy-{}", uuid::Uuid::new_v4()));
+        let state = CoreState::new(root.clone(), root.join("resources")).unwrap();
+        let mut previous = state.settings_snapshot().unwrap();
+        previous.app_autostart = true;
+        previous.runner_autostart = true;
+        let saved = state.persist_settings(previous).unwrap();
+        state.complete_service_removal().unwrap();
+        assert_eq!(state.settings_snapshot().unwrap(), saved);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_runner_starts_without_system_setup_and_blocks_live_mode_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        tauri::async_runtime::block_on(async {
+            let _isolation = remote::TEST_GATEWAY_LOCK.lock().await;
+            let root =
+                std::env::temp_dir().join(format!("ld-desktop-runner-{}", uuid::Uuid::new_v4()));
+            let state = CoreState::new(root.join("data"), root.join("resources")).unwrap();
+            let binary = root.join("fake bundled runtime");
+            std::fs::write(&binary, "#!/bin/sh\nexec sleep 60\n").unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let model = root.join("model.gguf");
+            let mut header = b"GGUF".to_vec();
+            header.extend(3u32.to_le_bytes());
+            header.extend(0u64.to_le_bytes());
+            header.extend(0u64.to_le_bytes());
+            std::fs::write(&model, header).unwrap();
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let configuration = settings::Settings {
+                api_port: port,
+                runner_path: binary.to_string_lossy().into_owned(),
+                model_directories: vec![root.to_string_lossy().into_owned()],
+                download_directory: root.join("models").to_string_lossy().into_owned(),
+                exposed_model_paths: vec![model.to_string_lossy().into_owned()],
+                ..Default::default()
+            };
+            state.persist_settings(configuration).unwrap();
+            run_runner_action(&state, true).await.unwrap();
+            assert!(state.is_runner_running());
+            for enabled in [true, false] {
+                let error = service::install(state.clone(), enabled).await.unwrap_err();
+                assert!(error.contains("Stop the runner"), "{error}");
+            }
+            assert!(
+                !root.join("data/service").exists(),
+                "ordinary Start must not stage/install OS helpers"
+            );
+            run_runner_action(&state, false).await.unwrap();
+            assert!(!state.is_runner_running());
+            run_runner_action(&state, true).await.unwrap();
+            run_runner_action(&state, false).await.unwrap();
+            assert!(model.exists());
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
