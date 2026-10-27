@@ -237,11 +237,10 @@ function Test-DefaultProfileCopy([IO.FileInfo]$File, [string]$Relative) {
     # template. Image vendors may add ordinary files there (for example CI
     # tool configuration). A byte-identical copy is generated scaffolding;
     # changed/unrecognized payload and model formats remain protected.
-    $copiedTemplateCache=$Relative -match '^AppData\\Local\\Microsoft\\VisualStudio\\[0-9]+\.[0-9]+_[a-f0-9]+\\(?:Item|Project)TemplatesCache_\{[0-9a-f-]{36}\}\\cache\.bin$'
-    if($File.Extension -match '^\.(?:gguf|safetensors|pt|pth|onnx|pkl)$' -or ($File.Extension -eq '.bin' -and -not $copiedTemplateCache)) { return $false }
-    # The named Visual Studio template cache is eligible only for the same
-    # byte-for-byte Default-copy proof below; arbitrary binary/model files stay
-    # excluded, and protected model/data paths veto the entire profile first.
+    if($File.Extension -match '^\.(?:gguf|safetensors|pt|pth|onnx|pkl)$') { return $false }
+    # .bin is a generic extension, not a reliable model discriminator. Like
+    # every other candidate it needs exact relative-path/length/SHA256 equality
+    # with the untouched Default template; new or changed payload stays intact.
     $default=(Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -Name Default -ErrorAction Stop).Default
     $default=[Environment]::ExpandEnvironmentVariables([string]$default)
     if(-not $default -or -not [IO.Path]::IsPathRooted($default)) { return $false }

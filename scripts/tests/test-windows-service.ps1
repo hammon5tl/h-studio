@@ -220,6 +220,17 @@ try {
     # deletion must preserve it and a retryable journal, not silently succeed.
     $profileBeforeRemoval=Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'"
     if(-not $profileBeforeRemoval) { throw 'The started native fixture did not create a service profile' }
+    # Report copied/generated binary-cache names together if a new Windows
+    # image needs review. Enumerate metadata only and never follow links.
+    $profileInventory=New-Object 'Collections.Generic.Queue[string]'
+    $profileInventory.Enqueue($profileBeforeRemoval.LocalPath)
+    while($profileInventory.Count -gt 0) {
+        foreach($entry in Get-ChildItem -Force -LiteralPath $profileInventory.Dequeue()) {
+            if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if($entry.PSIsContainer) { $profileInventory.Enqueue($entry.FullName) }
+            elseif($entry.Extension -eq '.bin') { Write-Output ('Service-profile binary scaffold: '+$entry.FullName.Substring($profileBeforeRemoval.LocalPath.Length+1)) }
+        }
+    }
     $profilePayload=Join-Path $profileBeforeRemoval.LocalPath 'llama-deck-user-note.txt'
     [IO.File]::WriteAllText($profilePayload, 'preserve unfamiliar profile payload')
     $profileBlocked=$false
