@@ -222,10 +222,28 @@ function Test-DefaultProfileCopy([IO.FileInfo]$File, [string]$Relative) {
     if(-not $default -or -not [IO.Path]::IsPathRooted($default)) { return $false }
     $original=Join-Path $default $Relative
     if(-not (Test-Path -LiteralPath $original -PathType Leaf)) { return $false }
-    Assert-PlainPath $original
-    $source=Get-Item -Force -LiteralPath $original
-    if($source.Length -ne $File.Length) { return $false }
-    return (Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash
+    $default=[IO.Path]::GetFullPath($default).TrimEnd('\')
+    Assert-PlainPath $default
+    $source=$null
+    for($hop=0; $hop -lt 16; $hop++) {
+        # Profile creation may materialize a template's file symlink (for
+        # example a tool alias). Resolve only the template leaf, within its
+        # exact Default tree; never traverse directory or external links.
+        Assert-PlainPath ([IO.Path]::GetDirectoryName($original))
+        $source=Get-Item -Force -LiteralPath $original
+        if($source.PSIsContainer) { return $false }
+        if(-not ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) { break }
+        if($source.LinkType -ne 'SymbolicLink' -or @($source.Target).Count -ne 1) { return $false }
+        $target=[string]@($source.Target)[0]
+        if($target.StartsWith('\??\') -or $target.StartsWith('\\?\')) { $target=$target.Substring(4) }
+        if(-not [IO.Path]::IsPathRooted($target)) { $target=Join-Path ([IO.Path]::GetDirectoryName($original)) $target }
+        $target=[IO.Path]::GetFullPath($target)
+        if(-not $target.StartsWith($default+'\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $original=$target
+        $source=$null
+    }
+    if(-not $source -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $source.Length -ne $File.Length) { return $false }
+    return (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash
 }
 function Remove-ServiceProfile {
     # SCM can create a profile for its virtual account, but it is not a SAM
