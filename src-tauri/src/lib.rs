@@ -1573,7 +1573,20 @@ mod core_tests {
                 ..Default::default()
             };
             state.persist_settings(configuration).unwrap();
-            run_runner_action(&state, true).await.unwrap();
+            let desktop = service::SystemServiceStatus {
+                supported: false,
+                setup_required: false,
+                installed: false,
+                control_ready: false,
+                enabled: false,
+                active: false,
+                mode: "desktop".into(),
+                reason: None,
+                warning: None,
+            };
+            service::start_with_status(state.clone(), desktop.clone())
+                .await
+                .unwrap();
             assert!(state.is_runner_running());
             for enabled in [true, false] {
                 let error = service::install(state.clone(), enabled).await.unwrap_err();
@@ -1585,7 +1598,9 @@ mod core_tests {
             );
             run_runner_action(&state, false).await.unwrap();
             assert!(!state.is_runner_running());
-            run_runner_action(&state, true).await.unwrap();
+            service::start_with_status(state.clone(), desktop)
+                .await
+                .unwrap();
             run_runner_action(&state, false).await.unwrap();
             assert!(model.exists());
             std::fs::remove_dir_all(root).unwrap();

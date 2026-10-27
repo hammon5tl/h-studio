@@ -1,53 +1,70 @@
-# Native runner services
+# Desktop runner and startup before login
 
-The runner is an OS service on Linux, macOS and Windows. The desktop, tray and
-automatic startup all control that same runner. No second inference process is
-started inside the desktop app.
+Opening Llama Deck does not install a service or ask for administrator approval.
+The desktop manages its bundled llama.cpp process as your normal user. Start,
+Stop, tray controls and **Start runner with app** all work in this mode without
+administrator access. Closing into the tray keeps inference running; **Quit
+Llama Deck** stops the runner and exits.
 
-On first opening, choose **Install runner service**. The operating system asks
-for administrator authorization to register its service. This does not start
-inference or enable startup before login. Start and Stop then work directly from
-the app and tray, without a terminal or administrator password. **Start runner
-with app** only starts the already installed service; it never installs one.
+**Runner before login** is optional and off by default. Stop the runner before
+changing this switch. Turning it on explicitly installs and enables the native
+OS service, using the operating system's authorization dialog. Installation
+leaves inference stopped. Subsequent Start/Stop actions control that same service
+without administrator approval; the desktop never starts a second engine.
 
-| Platform | Service manager | Runner identity | Ordinary controls | Before-login preference |
-| --- | --- | --- | --- | --- |
-| Linux | systemd | Your normal user | Scoped PolicyKit permissions from setup | No additional administrator approval |
-| macOS | launchd system daemon | Your normal user | Owner-only socket activation and private control socket | No additional administrator approval |
-| Windows | Service Control Manager | Dedicated passwordless virtual service account | Owner-scoped service permissions and authenticated local named pipe | Windows UAC when changing the startup type |
+| Platform | Before-login service | Runner identity | Runtime control |
+| --- | --- | --- | --- |
+| Linux | systemd | Your normal user | Scoped PolicyKit permissions and a private Unix socket |
+| macOS | launchd system daemon | Your normal user | Owner-only activation and private control sockets |
+| Windows | Service Control Manager | Dedicated passwordless virtual service account | Scoped service DACL and authenticated local named pipe |
 
-Windows uses the operating system's real configuration authorization: permission
-to change a service startup type also permits changing its executable and
-account. The app does not give those broader permissions to normal Start/Stop.
-It does not store your password or configure a personal account password for
-the runner.
+While before-login startup is on, the other desktop startup switches are on and
+locked. The app saves your previous choices. Turning the switch off removes the
+system service and its app-created integration, restores those desktop choices,
+and returns Start/Stop to the normal desktop runner. Ordinary settings saves
+cannot change this mode or discard its saved choices. Unrelated unsaved settings
+remain available to save or cancel separately.
 
-**Runner before login** is off initially. Enabling it sets the future boot
-preference and coordinates the desktop startup switches. Changing it leaves the
-current runner running or stopped as it was. An already active runner is reused
-when the desktop opens. Closing to the tray keeps it running; **Quit Llama Deck**
-stops the whole runner and exits. Explicit Stop also terminates the service
-process instead of leaving an idle inference manager.
+The **Danger zone** also removes an installed system service, including an unused
+installation from an older version. The runner must be stopped first. Neither
+removal path deletes models, downloaded files, settings, credentials or source.
+Cancelling OS authorization retains the previous mode. An ambiguous operation
+blocks Start until its result is reconciled, avoiding two competing runners.
 
-The Settings **Danger zone** removes the service through the native OS approval
-dialog. Models, downloads, settings and source files are preserved. The app then
-shows setup again. Cancelling authorization keeps the installed service.
+## Removal scope
 
-Use persistent application paths and keep the configured model folders available.
-On Linux use the native package or a persistent source checkout with systemd and
-PolicyKit. On macOS install the app in Applications. Setup stages a verified
-private copy of its executable and bundled runtime so launchd can also run a
-source build from Desktop or Documents without inheriting the GUI's privacy
-grants. Normal Start refreshes that copy after a stopped source rebuild, without
-changing system registration. It keeps at most two runtime generations and
-never copies models. Selected model folders still follow macOS privacy rules.
-Windows grants its dedicated
-service account the read access needed for selected model folders and write
-access for app data; personal EFS encryption and mapped network drives can still
-prevent service access. A locked encrypted system disk must be unlocked before
-any service can use it.
+- Linux removes its managed systemd unit, enablement links, PolicyKit rule and
+  action, fixed boot helper, account-specific installation lock and unused
+  integration directories. Its user-side installer and released IPC files are
+  removed too. Other users' units and unknown files are preserved.
+- macOS removes its LaunchDaemon, activation socket, protected service logs and
+  installation lock, user boot markers, installer and verified staged runtime
+  files. It only removes empty directories and known generated cache files;
+  unknown contents, symlinks and model weights are preserved.
+- Windows records the exact access rights it adds, before changing a folder's
+  permissions. Removal reverses those additions on every recorded path,
+  including model folders no longer in the library. Existing permissions and
+  subsequent unrelated changes are retained. It removes its SCM registration,
+  journal and temporary files. Any generated virtual-account profile is removed
+  only when its identity, location, unloaded state and disposable contents are
+  verified. Unknown profile contents or selected model/data paths are retained
+  with an explicit error so they cannot be silently erased.
 
-For source development, stop the runner in the app before rebuilding. Reopen
-the rebuilt desktop and use **Start runner**. Setup repair, when needed after a
-path change, is available from the app; routine development does not require a
-separate service command.
+Old Windows installations without a journal can only recover known app/model
+paths. Their app-specific service SID identifies explicit grants to remove;
+permissions of other identities and inherited rights are untouched. A path
+removed from an old configuration before journaling cannot be reconstructed.
+
+Startup before login needs persistent executable/resource paths and access to
+model folders. Linux requires systemd and PolicyKit for this optional feature;
+normal inference does not. Temporary AppImage mounts cannot host a persistent
+boot service. macOS stages only a verified executable and bundled runtime copy
+outside Desktop/Documents privacy restrictions, retaining at most two versions.
+Model folders still follow OS permissions. Windows encrypted personal files and
+mapped network drives can be unavailable to its service account. Encrypted system
+disks must be unlocked before a service can use them.
+
+For source development, stop the runner before rebuilding. Reopen the rebuilt
+app and press Start. No separate service command is required. Desktop login
+startup needs a stable native build; a Vite-dependent development executable is
+not registered as a login app.

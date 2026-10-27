@@ -19,9 +19,28 @@ if ($PermissionsOnly) {
     $Resources=Join-Path $root 'Runtime resources'
     New-Item -ItemType Directory -Path $application,$Resources | Out-Null
     $Executable=Join-Path $application 'fixture.exe'
-    # The permissions test never starts this registered fixture. It must never
-    # grant or rewrite permissions on the actual Windows/System32 executable.
-    Copy-Item -LiteralPath "$env:SystemRoot\System32\cmd.exe" -Destination $Executable
+    # A tiny real SCM process makes this fast native test exercise automatic
+    # virtual profile creation/unloading as well as ACLs, without a Rust/runtime
+    # build. It performs no inference and writes no model/application data.
+    $fixtureSource=Join-Path $application 'fixture.cs'
+    [IO.File]::WriteAllText($fixtureSource, @'
+using System;
+using System.ServiceProcess;
+public sealed class Fixture : ServiceBase {
+    public Fixture(string name) { ServiceName=name; AutoLog=false; }
+    protected override void OnStart(string[] args) { var path=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
+    protected override void OnStop() { }
+    public static void Main(string[] args) {
+        string name=null;
+        for(int i=0;i+1<args.Length;i++) if(args[i]=="--service-name") name=args[++i];
+        if(name==null) throw new ArgumentException("Missing scoped test service name");
+        ServiceBase.Run(new Fixture(name));
+    }
+}
+'@)
+    $framework=Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319'
+    & (Join-Path $framework 'csc.exe') /nologo /target:exe "/out:$Executable" "/reference:$(Join-Path $framework 'System.ServiceProcess.dll')" $fixtureSource
+    if($LASTEXITCODE -ne 0) { throw 'Cannot compile the native temporary SCM fixture' }
 } elseif (-not $Executable -or -not $Resources) { throw 'Supply the compiled executable and resources for the native runner lifecycle test' }
 # Elevated CI otherwise defaults ownership to BUILTIN\Administrators. Actual
 # desktop installs create these folders as the normal controlling user.
@@ -98,6 +117,14 @@ function Control([string]$Method) {
     } finally { $pipe.Dispose() }
 }
 try {
+    # A timed-out elevated child may still be running. A second process must
+    # fail without touching SCM/ACLs while the shared private lock is held.
+    $operationLockPath=Join-Path $data 'service/windows-operation.lock'
+    $heldLock=[IO.File]::Open($operationLockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    $blocked=$false
+    try { try { Manage install } catch { $blocked=$true } } finally { $heldLock.Dispose() }
+    if(-not $blocked -or (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw 'Concurrent runner setup did not fail before creating a service' }
+    foreach($path in $paths) { if((Explicit-Acl $path) -ne $originalAcls[$path]) { throw "Concurrent runner setup changed permissions on $path" } }
     Manage install
     $service = Get-Service -Name $name
     if ($service.Status -ne 'Stopped') { throw 'Installation must not start inference' }
@@ -114,6 +141,19 @@ try {
     $request.readPaths=@($models,$oldModels); $request.writePaths=@($models,$oldModels)
     Manage access
     $request.readPaths=@($models); $request.writePaths=@($models)
+    # The daemon can create settings/log/cache files owned by its virtual SID.
+    # Uninstall must return that ownership to the controller without deleting
+    # content, including a writable model folder since removed from settings.
+    $restoreTokens=$null; $restoreErrors=$null
+    $helperAst=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $helper).Path,[ref]$restoreTokens,[ref]$restoreErrors)
+    $restoreFunction=$helperAst.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Enable-OwnershipRestore'},$false)
+    Invoke-Expression $restoreFunction.Extent.Text
+    Enable-OwnershipRestore
+    $serviceOwnedFile=Join-Path $oldModels 'service-created-model-cache.bin'
+    [IO.File]::WriteAllText($serviceOwnedFile, 'keep the daemon-created file contents')
+    $ownedAcl=Get-Acl -LiteralPath $serviceOwnedFile
+    $ownedAcl.SetOwner((New-Object Security.Principal.SecurityIdentifier($serviceSid)))
+    Set-Acl -LiteralPath $serviceOwnedFile -AclObject $ownedAcl
     # A later manual grant for the same SID is not ours to remove. This also
     # exercises preserving access bits coalesced into an existing allow ACE.
     $changedAcl=Get-Acl -LiteralPath $oldModels
@@ -128,6 +168,12 @@ try {
     $journalPath=Join-Path $data 'service/windows-acl-journal.json'
     $journal=[IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
     if (-not @($journal.grants | Where-Object { $_.path -eq $oldModels }).Count) { throw 'The permissions journal must retain historical model paths' }
+    if ($PermissionsOnly) {
+        Start-Service -Name $name
+        $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        Stop-Service -Name $name
+        $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    }
     if (-not $PermissionsOnly) {
         Start-Service -Name $name
         $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
@@ -151,10 +197,21 @@ try {
     # Release native ServiceController handles before requesting DeleteService.
     $service.Dispose(); $service = $null
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    $crashedRequest=Join-Path $data ('service/windows-request-'+[Guid]::NewGuid().ToString()+'.json')
+    $crashedJournal=Join-Path $data ('service/windows-acl-journal.json.'+[Guid]::NewGuid().ToString('N')+'.tmp')
+    $unmanagedData=Join-Path $data 'service/preserve-user-file.txt'
+    foreach($path in @($crashedRequest,$crashedJournal,$unmanagedData)) { [IO.File]::WriteAllText($path, 'preserve unrelated data; remove only app artifacts') }
     Manage remove
+    if (Test-Path -LiteralPath $crashedRequest) { throw 'An interrupted app request file was retained' }
+    if (Test-Path -LiteralPath $crashedJournal) { throw 'An interrupted app journal transaction was retained' }
+    if (-not (Test-Path -LiteralPath $unmanagedData)) { throw 'Unrelated data in the service metadata directory must be retained' }
+    $modelFileRules=(Get-Acl -LiteralPath $sourceSentinel).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+    if (@($modelFileRules | Where-Object {$_.IdentityReference.Value -eq $serviceSid}).Count) { throw 'Inherited app-created permissions remained on a model file' }
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw 'Runner service removal did not finish' }
     if (-not (Test-Path -LiteralPath $sourceSentinel) -or -not (Test-Path -LiteralPath $oldSentinel) -or -not (Test-Path -LiteralPath $request.executable) -or -not (Test-Path -LiteralPath (Join-Path $data 'settings.json'))) { throw 'Service removal must retain models, settings and application source/build files' }
     if (Test-Path -LiteralPath $journalPath) { throw 'The completed permissions journal must be removed' }
+    if (Test-Path -LiteralPath $operationLockPath) { throw 'Successful removal left its operation lock file' }
+    if ([IO.File]::ReadAllText($serviceOwnedFile) -ne 'keep the daemon-created file contents' -or (Get-Acl -LiteralPath $serviceOwnedFile).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $ownerSid) { throw 'Service-owned file ownership was not restored without changing data' }
     if (Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'") { throw 'The generated virtual service profile reference must be removed' }
     foreach ($path in $paths) {
         if ((Explicit-Acl $path) -ne $originalAcls[$path]) { throw "Service removal did not restore only its own ACL additions on $path" }

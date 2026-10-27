@@ -34,7 +34,7 @@ function Get-GrantMasks($Acl, [string]$Sid) {
     return $masks
 }
 function New-Journal {
-    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=@() }
+    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=@(); writableRoots=@() }
 }
 function Read-Journal {
     Assert-PlainPath $journalPath
@@ -47,7 +47,10 @@ function Read-Journal {
         if (-not $entry.path -or $entry.inheritance -notin @(0,1,2,3) -or $entry.propagation -notin @(0,1,2,3) -or [int64]$entry.mask -le 0 -or [int64]$entry.mask -gt 2032127 -or [int64]$entry.after -lt 0 -or [int64]$entry.after -gt 2032127) { throw 'Runner permission journal entry is invalid; existing permissions were retained' }
         $grants += @{ path=[string]$entry.path; inheritance=[int]$entry.inheritance; propagation=[int]$entry.propagation; mask=[int64]$entry.mask; after=[int64]$entry.after }
     }
-    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=$grants }
+    $roots=@($value.writableRoots | Where-Object { $_ })
+    if ($roots.Count -gt 16384) { throw 'Runner writable-path journal is invalid' }
+    foreach($root in $roots) { if($root -isnot [string] -or -not [IO.Path]::IsPathRooted($root)) { throw 'Runner writable-path journal contains an invalid path' } }
+    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=$grants; writableRoots=$roots }
 }
 function Save-Journal {
     Assert-PlainPath ([IO.Path]::GetDirectoryName($journalPath))
@@ -55,6 +58,7 @@ function Save-Journal {
     $temporary = $journalPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     try {
         $bytes = [Text.Encoding]::UTF8.GetBytes(($script:journal | ConvertTo-Json -Depth 8 -Compress))
+        if ($bytes.Length -gt 2097152 -or @($script:journal.grants).Count -gt 16384 -or @($script:journal.writableRoots).Count -gt 16384) { throw 'Too many runner permission records; no further permissions were applied' }
         $stream = New-Object IO.FileStream($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough)
         try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
         if (Test-Path -LiteralPath $journalPath) { [IO.File]::Replace($temporary, $journalPath, [NullString]::Value) } else { [IO.File]::Move($temporary, $journalPath) }
@@ -66,6 +70,10 @@ function Add-PathAccess([string]$Path, [string]$Sid, [string]$Permission) {
     $item = Get-Item -Force -LiteralPath $Path
     $acl = Get-Acl -LiteralPath $Path
     $identity = New-Object Security.Principal.SecurityIdentifier($Sid)
+    if ($Permission -eq 'Modify' -and $script:journal.writableRoots -notcontains $item.FullName) {
+        $script:journal.writableRoots += $item.FullName
+        Save-Journal
+    }
     $needed = [Security.AccessControl.FileSystemRights]$Permission
     # Do not rewrite existing Program Files or administrator-managed ACLs on
     # ordinary Start when the account already has the required access.
@@ -138,6 +146,63 @@ function Add-LegacyCleanup([string]$Path) {
         }
     }
 }
+function Enable-OwnershipRestore {
+    if ('LlamaDeckOwnershipRestore' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class LlamaDeckOwnershipRestore {
+    [StructLayout(LayoutKind.Sequential)] struct Luid { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct Privilege { public uint Count; public Luid Id; public uint Attributes; }
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr value);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool LookupPrivilegeValue(string system, string name, out Luid value);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool all, ref Privilege value, uint size, IntPtr previous, IntPtr returned);
+    public static void Enable() {
+        IntPtr token;
+        if(!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            Luid id;
+            if(!LookupPrivilegeValue(null, "SeRestorePrivilege", out id)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            var value=new Privilege {Count=1, Id=id, Attributes=2};
+            if(!AdjustTokenPrivileges(token, false, ref value, 0, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            int error=Marshal.GetLastWin32Error();
+            if(error != 0) throw new Win32Exception(error);
+        } finally {CloseHandle(token);}
+    }
+}
+'@
+    # A UAC credential prompt may authorize a different administrator. Restore
+    # ownership to the original controller SID, never to that administrator.
+    [LlamaDeckOwnershipRestore]::Enable()
+}
+function Restore-ServiceOwnedFiles {
+    $roots=@($data) + @($script:journal.writableRoots) + @($request.writePaths)
+    $pending=New-Object 'Collections.Generic.Queue[string]'
+    $seen=New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach($root in $roots) { if($root -and (Test-Path -LiteralPath $root)) { Assert-PlainPath $root; $pending.Enqueue([IO.Path]::GetFullPath($root)) } }
+    $restoreEnabled=$false
+    while($pending.Count -gt 0) {
+        $path=$pending.Dequeue()
+        if(-not $seen.Add($path)) { continue }
+        $item=Get-Item -Force -LiteralPath $path
+        # Never traverse junctions/symlinks into unrelated model or data trees.
+        if($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $acl=Get-Acl -LiteralPath $path
+        if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $serviceSid) {
+            if(-not $restoreEnabled) { Enable-OwnershipRestore; $restoreEnabled=$true }
+            $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier($ownerSid)))
+            Set-Acl -LiteralPath $path -AclObject $acl
+        }
+        if($item.PSIsContainer) {
+            foreach($child in Get-ChildItem -Force -LiteralPath $path) {
+                if(-not ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Enqueue($child.FullName) }
+            }
+        }
+    }
+}
 function Remove-ServiceProfile {
     # SCM can create a profile for its virtual account, but it is not a SAM
     # user account. Use Windows' profile provider only for this exact private
@@ -189,6 +254,16 @@ $action = [string]$request.action
 $data = [string]$request.dataDir
 Assert-PlainPath $data
 $journalPath = Join-Path $data 'service/windows-acl-journal.json'
+# FileShare.None serializes GUI, service-access synchronization and an earlier
+# elevated helper that may outlive the desktop's timeout. No privileged broker
+# or global cross-session mutex is needed; the controlling user owns this path.
+$operationLockPath=Join-Path $data 'service/windows-operation.lock'
+Assert-PlainPath ([IO.Path]::GetDirectoryName($operationLockPath))
+Assert-PlainPath $operationLockPath
+try { $operationLock=[IO.File]::Open($operationLockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) }
+catch { throw 'Another Windows runner setup or cleanup operation is still running. Wait for it to finish, then retry; no permissions were changed' }
+$removeOperationLock=$false
+try {
 $service = Get-Service -Name $name -ErrorAction SilentlyContinue
 $serviceSid = Get-ServiceSid $name
 $journalExisted = Test-Path -LiteralPath $journalPath
@@ -216,22 +291,34 @@ if ($action -eq 'remove') {
         foreach ($path in @($data, [string]$request.resources, [string]$request.executable, [IO.Path]::GetDirectoryName([string]$request.executable)) + @($request.readPaths) + @($request.writePaths)) { Add-LegacyCleanup ([string]$path) }
         if ($script:journal.grants.Count -gt 0) { Save-Journal }
     }
-    Remove-ServiceProfile
+    Restore-ServiceOwnedFiles
     # Cleanup precedes DeleteService: if a protected path cannot be restored,
     # the app retains a discoverable installation and can retry the same switch.
     Undo-Journal
     $remaining = Get-Service -Name $name -ErrorAction SilentlyContinue
     if ($remaining) { $remaining.Dispose(); Invoke-Sc -ScArguments @('delete', $name) }
+    $deleteDeadline=[DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $pendingService=Get-Service -Name $name -ErrorAction SilentlyContinue
+        if(-not $pendingService) { break }
+        $pendingService.Dispose()
+        if([DateTime]::UtcNow -ge $deleteDeadline) { throw 'Windows is still releasing the deleted runner service. Retry cleanup after closing other service-management windows' }
+        Start-Sleep -Milliseconds 150
+    } while($true)
+    # SCM retains the service account/profile while its registration exists.
+    # Delete that registration before waiting for the OS-generated profile.
+    Remove-ServiceProfile
     if (Test-Path -LiteralPath $journalPath) { Remove-Item -Force -LiteralPath $journalPath }
     # Interrupted GUI shutdown may have left fixed-format helper/request files.
     # Only these app-owned ephemeral artifacts are eligible, never model/data
     # files or arbitrary contents of the service/data directory.
     foreach ($artifact in Get-ChildItem -Force -LiteralPath ([IO.Path]::GetDirectoryName($journalPath))) {
-        if ($artifact.Name -match '^windows-(?:helper-[0-9a-f-]{36}\.ps1|request-[0-9a-f-]{36}\.json|result-[0-9a-f-]{36}\.txt)$' -and -not $artifact.PSIsContainer) {
+        if (($artifact.Name -match '^windows-(?:helper-[0-9a-f-]{36}\.ps1|request-[0-9a-f-]{36}\.json|result-[0-9a-f-]{36}\.txt)$' -or $artifact.Name -match '^windows-acl-journal\.json\.[0-9a-f]{32}\.tmp$') -and -not $artifact.PSIsContainer) {
             Assert-PlainPath $artifact.FullName
             Remove-Item -Force -LiteralPath $artifact.FullName
         }
     }
+    $removeOperationLock=$true
     exit 0
 }
 if ($action -eq 'startup') {
@@ -346,6 +433,8 @@ public static class LlamaDeckServiceInstaller {
             Invoke-Sc -ScArguments @('config', $name, 'start=', $previousStart)
             Invoke-Sc -ScArguments @('privs', $name, $previousPrivileges)
             Invoke-Sc -ScArguments @('sdset', $name, $previousSddl)
+        } elseif (-not $journalExisted -and $script:journal.grants.Count -eq 0 -and (Test-Path -LiteralPath $journalPath)) {
+            Remove-Item -Force -LiteralPath $journalPath
         }
     } catch {
         Write-Error -ErrorAction Continue "Runner setup failed and Windows could not confirm rollback: $($_.Exception.Message). Original error: $($originalError.Exception.Message)"
@@ -354,3 +443,11 @@ public static class LlamaDeckServiceInstaller {
     throw $originalError
 }
 # Installation intentionally does not call Start-Service.
+} finally {
+    $operationLock.Dispose()
+    if($removeOperationLock) {
+        # Delete only after releasing our handle. A concurrent operation opens
+        # with FileShare.None and therefore prevents this deletion safely.
+        try { [IO.File]::Delete($operationLockPath) } catch { }
+    }
+}

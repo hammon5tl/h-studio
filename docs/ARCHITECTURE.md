@@ -70,46 +70,36 @@ so a tray context menu is the portable way to show the window or quit. Desktop
 environments may require an AppIndicator extension. The app remains usable from
 its normal launcher when a tray is unavailable.
 
-On Linux, the installed systemd unit runs this same application in headless mode
-as the normal user. A private Unix socket accepts commands only from that user.
-The desktop reuses that process. **Stop runner** shuts down the whole process and
-releases its socket and API listeners; **Start runner** starts it again. A stale
-service diagnostic mode is not a separate running state or a reason to block Start.
-Closing to the tray hides the GUI, while **Quit Llama Deck** stops the runner and
-exits. See [Linux setup](LINUX_SOURCE.md).
+The normal desktop owns its bundled inference process as the signed-in user.
+It needs no installed OS service. Every Start path, including tray and app startup,
+uses this ordinary runner while **Runner before login** is off. The process action
+and settings gate serialize mode changes, so a delayed startup scan cannot revive
+an old owner after Stop or a completed transition.
 
-Native Linux/systemd setup is an explicit first-run operation. A privileged
-installer writes a root-owned unit, a fixed boot-only helper and scoped PolicyKit
-rules. Start/Stop invoke noninteractive systemctl against only the account's unit;
-they never invoke the installer or write system files. The boot helper permits
-only enable/disable of that fixed unit, checks the requesting account, and has a
-custom action with default denial. No permission is granted to generic shells,
-unit-file management, other services, restart or property changes. The runner
-itself always runs as the normal user. Permission inspection is bounded and
-noninteractive, including when the PolicyKit rules directory is not user-readable.
+Enabling before-login startup is an explicit, stopped-only transaction: preserve
+the desktop startup choices, configure native integration through OS approval,
+and select that service as the runner owner. Opening the app never installs it.
+Turning the option off removes the native integration, restores the saved desktop
+choices, and returns ownership to the desktop. The initial scan, tray and GUI use
+the same Start/Stop path. An existing live service is reused; no parallel engine
+is launched. Linux systems without systemd can still use ordinary inference.
 
-All supported desktop platforms use an explicitly installed native service. A
-missing service blocks desktop, tray and automatic Start until setup completes.
-The shared controller owns framing, inference lifecycle and supervision; each OS
-owns its service registration and authenticated local transport. There is no
-in-process fallback from the desktop. Linux requires systemd and PolicyKit; use
-the native package or a persistent source build, not a temporary AppImage mount.
+Linux uses systemd as the normal user, with a private same-user socket and fixed,
+scoped PolicyKit controls. macOS uses a system LaunchDaemon as that same user,
+with a root-protected owner-only activation socket and private control channel.
+Windows uses SCM with a passwordless virtual account, restricted service rights
+and authenticated local named pipes. Shared controller code owns framed commands,
+supervision and complete shutdown. OS-specific modules register and authenticate
+the native owner; the HTTP inference API cannot administer these integrations.
 
-macOS uses a system LaunchDaemon running as the desktop user, with an owner-only
-activation socket in a persistent root-owned directory. The private control
-socket is the same authenticated Unix transport as Linux. Socket activation
-starts the registered job without administrator authorization. A private user
-boot preference determines whether the initial launchd boot check starts the
-runner or exits. Explicit Stop exits the service; launchd does not keep it alive.
-
-Windows uses SCM with a dedicated passwordless virtual service account and an
-owner-scoped service DACL. The controller can query, Start and Stop but cannot
-change the service binary or identity. Named pipes reject remote clients and
-verify both client owner SID and SCM server PID/service SID. Model folders get
-read access for that account; app data gets write access. Updating a Windows
-service startup type requires UAC because SERVICE_CHANGE_CONFIG also permits
-changing its identity and executable. Those broad rights are not delegated to
-ordinary runtime controls. See [native services](SERVICES.md).
+Native removal is scoped to app-created integration. Windows journals exact ACL
+additions across historical paths and reverses those rights, preserving unrelated
+permissions. Unix cleanup removes known managed system artifacts, released IPC
+files and verified service caches without recursively deleting user directories.
+Unknown files, models, downloads, credentials and source remain intact. See
+[service lifecycle and removal](SERVICES.md) for the native scope and migration
+limits. A stale Unix socket is removed only after exclusive ownership of its
+private lock proves the old runner has exited.
 
 The tray's runner action uses that same control path. Its label changes between
 Start, Starting, Stop and Stopping, and transitions disable the action. An icon

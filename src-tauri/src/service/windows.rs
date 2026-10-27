@@ -257,7 +257,11 @@ fn status_sync(data: &Path) -> SystemServiceStatus {
             status.control_ready = matches!(open_service(&name, CONTROL_RIGHTS), Ok(Some(_)));
             if !status.control_ready { status.reason = Some("The runner service exists, but this Windows account cannot control it. Repair runner setup in the app to restore its scoped permissions.".into()); }
         }
-        Ok(None) => status.reason = Some("Install the runner service to let Llama Deck run models independently of its window. Windows asks for administrator approval once during setup.".into()),
+        Ok(None) if data.join("service/windows-acl-journal.json").is_file() => {
+            status.installed = true;
+            status.reason = Some("Windows runner cleanup is unfinished. Turn off startup before login again to remove the remaining service references; models and data are preserved.".into());
+        }
+        Ok(None) => status.reason = Some("Enable startup before login to install the Windows runner service. Ordinary runner controls do not need it.".into()),
         Err(error) => status.reason = Some(error),
     }
     status
@@ -701,6 +705,25 @@ pub(super) async fn remove(state: CoreState) -> Result<SystemServiceStatus, Remo
         let status = system_status(&state.data_dir).await;
         if !status.installed {
             state.gui_service_uncertain.store(false, Ordering::Release);
+            // manage() has returned, so its request/helper/diagnostic guards
+            // already removed their files. Retain any unrelated user payload.
+            match tokio::fs::remove_dir(state.data_dir.join("service")).await {
+                Ok(()) => (),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    ()
+                }
+                Err(error) => state.log(
+                    "warning",
+                    format!(
+                        "Runner removed; could not remove its empty metadata directory: {error}"
+                    ),
+                ),
+            }
             return Ok(status);
         }
         if tokio::time::Instant::now() >= deadline {

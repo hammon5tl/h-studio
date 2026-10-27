@@ -89,14 +89,11 @@ See [validation](docs/VALIDATION.md) for what has actually been tested.
 
 ## Limits
 
-- The runner is an installed native OS service on Linux, macOS and Windows.
-  Setup and removal use the OS authorization dialog; ordinary Start/Stop and
-  app-triggered startup need no administrator password. Before-login startup
-  uses systemd on Linux, launchd on macOS and SCM on Windows. Windows requires
-  UAC when changing its service startup type; the other platforms use the
-  permissions established at setup. Boot preferences affect future startup,
-  without starting or stopping the current runner. Quit stops the runner and
-  exits. Encrypted disks still need unlocking during boot. See [service management](docs/SERVICES.md).
+- Normal inference runs as your user without service installation or administrator
+  approval. Optional **Runner before login** installs the native system service;
+  turning it off removes that integration and restores normal desktop operation.
+  Start/Stop use the selected runner consistently. Stop before changing modes.
+  Encrypted disks still need unlocking during boot. See [runner lifecycle](docs/SERVICES.md).
 - The public catalog supports public, ungated repositories; no Hugging Face sign-in
   or license-acceptance flow is implemented.
 - Individual split GGUF downloads are disabled; import complete shard groups.

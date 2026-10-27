@@ -67,60 +67,34 @@ and reload weights.
 
 ## Runner lifecycle and startup before graphical login
 
-On a native Linux installation or persistent source build with systemd, the app
-checks its runner service when it opens. If setup is missing or incomplete, it
-shows **Install runner service** (or **Finish setup**) before other controls.
-Only this explicit installation needs OS administrator approval. It installs the
-service and narrowly scoped controls for your account; it does not start the
-runner or enable boot startup. An existing installation keeps its running and
-boot states when upgraded. Cancelling approval leaves setup available to retry.
-
-**Start runner** starts the app's single managed runner. On Linux, an installed
-systemd unit runs that same process. The desktop controls it through a private,
-same-user Unix socket; it does not launch a second inference engine.
-**Stop runner** terminates the whole headless process, its engine and listeners.
-No idle background controller is left behind. Starting again uses the same
-configured runner, even when its unit is installed but currently stopped.
-Start, Stop, tray actions and **Start the runner with the app** never install or
-rewrite a service and never request administrator approval. If setup is missing,
-automatic startup stops and the app shows setup instead of an implicit prompt.
+The app opens directly without installing a service or requesting administrator
+approval. **Start runner**, the tray and **Start runner with app** launch the
+bundled engine as your user. Stop and Quit terminate that managed process.
+Closing into the tray keeps it running.
 
 **Runner before login** is the first Desktop startup option and is off by default.
-It applies immediately using the permissions established during setup and
-configures future OS boot startup only. It does not request another password or
-start or stop the current runner. Missing permissions require explicit setup
-repair instead of falling back to another administrative installer.
-When enabled, the other desktop startup options are on and locked: open the app at
-login, start in the tray, start the runner with the app, and keep running when the
-window closes. Turning boot startup off leaves those values on and editable.
-Unrelated unsaved settings remain available to save or discard separately.
+Stop the runner before changing it. Enabling it explicitly installs/enables the
+systemd service and scoped controls through the OS approval dialog, leaving the
+runner stopped. Start and Stop then control that service without further
+approval. Other startup switches are on and locked while boot mode is enabled.
 
-Closing the window with **Keep running when the window closes** enabled hides it
-to the tray. **Quit Llama Deck** stops the complete runner and exits the desktop
-app. If a runner is already active when the app opens, the app reuses it.
+Turning the option off removes the unit, PolicyKit integration, fixed helper and
+managed locks/caches. It restores your desktop startup choices and returns all
+ordinary controls to the desktop runner. Models, downloads, credentials, settings
+and source remain available. Existing legacy manual services can also be removed
+from the Settings **Danger zone**. Cancelling approval preserves the previous
+mode; unrelated unsaved settings stay available separately.
 
-The boot unit runs as your user with the same settings and model paths. Keep the
-configured binary and runtime resources at stable paths. AppImage temporary mounts
-are unsuitable for persistent boot startup; use a native package or a stable local
-build. After source changes, use **Stop runner** before rebuilding and **Start
-runner** from the rebuilt app. No separate service restart command is needed.
+Only optional boot startup requires systemd, PolicyKit and persistent binary,
+runtime and data paths. Use the native package or a stable source build for that
+feature; temporary AppImage mounts cannot host it. Ordinary inference works
+without this integration. A LUKS disk must still be unlocked before boot services
+can read it; the runner cannot bypass encryption.
 
-Runner setup requires Linux with systemd and PolicyKit, using the native package
-or a persistent source build. There is no separate desktop-only runner fallback.
-A portable AppImage may reuse an already installed native service, but cannot
-install its persistent binary from a temporary mount. Linux release builds use
-the Debian package. macOS and Windows use their own native services through the
-same app controls; see [native services](SERVICES.md).
-
-A LUKS-encrypted system disk must still be unlocked at boot. The service can start
-after that unlock, before the graphical desktop login; it cannot bypass encryption.
-
-The **Danger zone** at the bottom of Settings can uninstall the native runner
-service. Confirming stops the runner, disables its boot/login startup and removes
-only its system integration. OS approval is needed to remove root-owned service
-files; models, app settings, downloads and source files are kept. Save or cancel
-pending settings edits before uninstalling. Afterwards the app returns to runner
-setup. Cancelling OS approval keeps the previous service and login state.
+Stop the runner before rebuilding source, reopen the rebuilt app and press Start.
+The app handles the selected owner; no terminal service command is required.
+Desktop login startup requires a stable native build because a development UI
+depends on its Vite server. See [service management](SERVICES.md) for all OSes.
 
 Unsaved settings use a floating bottom action bar, outside the page layout.
 **Cancel** discards the draft; **Save changes** applies it. Both remain reachable

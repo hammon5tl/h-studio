@@ -85,6 +85,13 @@ pub async fn start(state: CoreState) -> Result<(), String> {
         return result;
     }
     let status = system_status(&state.data_dir).await;
+    start_with_status(state, status).await
+}
+
+pub(crate) async fn start_with_status(
+    state: CoreState,
+    status: SystemServiceStatus,
+) -> Result<(), String> {
     let boot = state.settings_snapshot()?.runner_before_login || status.enabled;
     if !boot {
         if status.active {
@@ -121,6 +128,18 @@ pub async fn start(state: CoreState) -> Result<(), String> {
 
 /// Stop inference and its headless owner; never leave an idle control daemon.
 pub async fn stop(state: CoreState) -> Result<(), String> {
+    // Desktop ownership is explicit. Stopping it must never stop an unrelated
+    // installed unit (for example one using another data directory).
+    if state.is_runner_running() {
+        let owner = state.clone();
+        let result = tokio::task::spawn_blocking(move || owner.stop_runner())
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = crate::remote::sync(&state).await {
+            state.log("error", error);
+        }
+        return result;
+    }
     if let Some(result) = forward::<()>(&state.data_dir, "stop_runner", serde_json::json!({})).await
     {
         result?;
@@ -791,6 +810,56 @@ mod unix {
             });
         }
         #[test]
+        fn crashed_runner_socket_is_removed_only_after_its_owner_releases_the_lock() {
+            tauri::async_runtime::block_on(async {
+                let root = directory();
+                let mut owner = bind(&root).unwrap();
+                assert!(!shutdown_released(&root).unwrap());
+                // A killed process has no Rust destructor to unlink its socket.
+                owner._socket.0.take();
+                drop(owner);
+                assert!(socket_path(&root).exists());
+                wait_for_shutdown(&root).await.unwrap();
+                assert!(!socket_path(&root).exists());
+                cleanup_removed_integration(&root).unwrap();
+                assert!(!control_directory(&root).exists());
+                fs::remove_dir_all(root).unwrap();
+            });
+        }
+
+        #[test]
+        fn common_uninstall_removes_managed_helpers_and_keeps_models_unknown_files_and_symlinks() {
+            tauri::async_runtime::block_on(async {
+                let root = directory();
+                let owner = bind(&root).unwrap();
+                let service = control_directory(&root);
+                let model = service.join("keep.gguf");
+                fs::write(&model, b"GGUF model data").unwrap();
+                let credentials = service.join("credentials.json");
+                fs::write(&credentials, b"user-owned credentials").unwrap();
+                let helper = service.join("install-system-service.sh");
+                fs::write(
+                    &helper,
+                    include_str!("../scripts/install-system-service.sh"),
+                )
+                .unwrap();
+                drop(owner);
+                cleanup_removed_integration(&root).unwrap();
+                assert!(!helper.exists());
+                assert!(!lock_path(&root).exists());
+                assert_eq!(fs::read(&model).unwrap(), b"GGUF model data");
+                assert_eq!(fs::read(&credentials).unwrap(), b"user-owned credentials");
+                std::os::unix::fs::symlink(&model, &helper).unwrap();
+                cleanup_removed_integration(&root).unwrap();
+                assert!(fs::symlink_metadata(&helper)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert!(model.exists());
+                fs::remove_dir_all(root).unwrap();
+            });
+        }
+        #[test]
         fn stop_delivers_its_reply_and_requests_whole_service_exit() {
             tauri::async_runtime::block_on(async {
                 let _isolation = crate::remote::TEST_GATEWAY_LOCK.lock().await;
@@ -1305,9 +1374,21 @@ mod linux {
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(180), command.output())
             .await
-            .map_err(|_| "Runner service setup or the operating-system authorization timed out. Check setup again before retrying".to_string())?
+            .map_err(|_| {
+                state.gui_service_uncertain.store(true, std::sync::atomic::Ordering::Release);
+                "Runner service setup or the operating-system authorization timed out. Check startup before login before retrying".to_string()
+            })?
             .map_err(|error| format!("Cannot start runner service setup: {error}"))?;
         if !output.status.success() {
+            if output
+                .status
+                .code()
+                .is_none_or(|code| code == 75 || code >= 128)
+            {
+                state
+                    .gui_service_uncertain
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             let detail = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
                 "Runner service setup was not completed: {}",
