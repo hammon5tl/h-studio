@@ -182,6 +182,8 @@ try {
         Control stop_runner | Out-Null
         $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
     }
+    if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue) -or -not (Test-Path -LiteralPath $journalPath)) { throw 'Ordinary Stop must preserve the service and its permission journal' }
+    if (-not (Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'")) { throw 'Ordinary Stop must retain the virtual account profile' }
     Manage startup $true
     if ((Get-CimInstance Win32_Service -Filter "Name='$name'").StartMode -ne 'Auto') { throw 'Before-login startup was not enabled' }
     if ((Get-Service -Name $name).Status -ne 'Stopped') { throw 'Changing startup must not implicitly start a stopped service' }

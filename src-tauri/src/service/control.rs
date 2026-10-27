@@ -266,6 +266,7 @@ pub(crate) async fn dispatch(control: ControlState, request: Request) -> Result<
         _ => Err("Unknown service control operation".into()),
     }
 }
+#[cfg(unix)]
 pub(crate) async fn serve_client<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     state: ControlState,

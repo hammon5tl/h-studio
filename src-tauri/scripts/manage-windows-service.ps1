@@ -159,18 +159,26 @@ public static class LlamaDeckOwnershipRestore {
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr value);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool LookupPrivilegeValue(string system, string name, out Luid value);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegUnLoadKey(IntPtr root, string path);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool all, ref Privilege value, uint size, IntPtr previous, IntPtr returned);
     public static void Enable() {
         IntPtr token;
         if(!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
         try {
-            Luid id;
-            if(!LookupPrivilegeValue(null, "SeRestorePrivilege", out id)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            var value=new Privilege {Count=1, Id=id, Attributes=2};
-            if(!AdjustTokenPrivileges(token, false, ref value, 0, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            int error=Marshal.GetLastWin32Error();
-            if(error != 0) throw new Win32Exception(error);
+            foreach(string name in new [] { "SeRestorePrivilege", "SeBackupPrivilege" }) {
+                Luid id;
+                if(!LookupPrivilegeValue(null, name, out id)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var value=new Privilege {Count=1, Id=id, Attributes=2};
+                if(!AdjustTokenPrivileges(token, false, ref value, 0, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                int error=Marshal.GetLastWin32Error();
+                if(error != 0) throw new Win32Exception(error);
+            }
         } finally {CloseHandle(token);}
+    }
+    public static void Unload(string sid) {
+        if(!System.Text.RegularExpressions.Regex.IsMatch(sid, "^S-1-5-80-(?:[0-9]+-){4}[0-9]+(?:_Classes)?$")) throw new ArgumentException("Invalid private service hive");
+        int error=RegUnLoadKey(new IntPtr(unchecked((int)0x80000003)), sid);
+        if(error != 0 && error != 2) throw new Win32Exception(error, "Windows could not release the stopped runner's private service profile");
     }
 }
 '@
@@ -215,7 +223,6 @@ function Remove-ServiceProfile {
         $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop
         if (-not $profile) { return }
     }
-    if ($profile.Loaded) { throw 'Windows has not released the runner service profile yet. Wait briefly and turn off before-login startup again; its files were preserved' }
     $profilePath = [IO.Path]::GetFullPath([string]$profile.LocalPath).TrimEnd('\')
     $expected = [IO.Path]::GetFullPath((Join-Path "$env:SystemRoot\ServiceProfiles" $name)).TrimEnd('\')
     if (-not $profilePath.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { throw "The runner's Windows profile uses an unexpected location; it was preserved: $profilePath" }
@@ -233,8 +240,23 @@ function Remove-ServiceProfile {
             $relative = $entry.FullName.Substring($profilePath.Length+1)
             # These are generated registry hives/logs, not model/application
             # data. Unknown payload is retained rather than guessed disposable.
-            if ($relative -notmatch '^(?:NTUSER\.DAT(?:\.LOG[12]?)?|NTUSER\.DAT\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms)|AppData\\Local\\Microsoft\\Windows\\UsrClass\.dat(?:\.LOG[12]?|\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms))?)$') { throw "The runner's Windows profile contains files that may be user data; all files were preserved: $profilePath" }
+            if ($relative -notmatch '^(?:NTUSER\.INI|NTUSER\.DAT(?:\.LOG[12]?)?|NTUSER\.DAT\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms)|AppData\\Local\\Microsoft\\Windows\\UsrClass\.dat(?:\.LOG[12]?|\{[0-9a-f-]+\}\.(?:TM\.blf|TMContainer[0-9]+\.regtrans-ms))?)$') { throw "The runner's Windows profile contains files that may be user data; all files were preserved: $profilePath" }
         }
+    }
+    if($profile.Loaded) {
+        # Windows can cache a service's hive after SCM deletion. Only unload
+        # our exact private SID after confirming no live process still uses it.
+        # RegUnLoadKey is the supported non-force API: Windows refuses if other
+        # handles require the hive; never kill processes or close their handles.
+        foreach($process in Get-CimInstance Win32_Process) {
+            $owner=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+            if($owner.ReturnValue -eq 0 -and $owner.Sid -eq $serviceSid) { throw 'A runner service process is still exiting. Wait and retry removal; all profile files were preserved' }
+        }
+        Enable-OwnershipRestore
+        [LlamaDeckOwnershipRestore]::Unload($serviceSid+'_Classes')
+        [LlamaDeckOwnershipRestore]::Unload($serviceSid)
+        $profile=Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop
+        if(-not $profile) { return }
     }
     Remove-CimInstance -InputObject $profile
     if (Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop) { throw 'Windows did not confirm removal of the generated runner profile' }
