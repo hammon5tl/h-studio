@@ -117,6 +117,18 @@ function Control([string]$Method) {
     } finally { $pipe.Dispose() }
 }
 try {
+    # Namespace prefixes must never turn an external UNC/object target into an
+    # apparently internal relative path. Exercise the shared resolver directly.
+    $parseTokens=$null; $parseErrors=$null
+    $managementAst=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $helper).Path,[ref]$parseTokens,[ref]$parseErrors)
+    $resolveFunction=$managementAst.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Resolve-LocalLinkTarget'},$false)
+    Invoke-Expression $resolveFunction.Extent.Text
+    foreach($external in @('\\?\UNC\server\share','\??\UNC\server\share','\\server\share','\\?\GLOBALROOT\Device\HarddiskVolume1','C:relative','\rooted')) {
+        if(Resolve-LocalLinkTarget $external $data) { throw "External namespace link was accepted: $external" }
+    }
+    if((Resolve-LocalLinkTarget 'relative-file' $data) -ne (Join-Path $data 'relative-file')) { throw 'Ordinary relative link resolution failed' }
+    $extended='\\?\'+$data+'\relative-file'
+    if((Resolve-LocalLinkTarget $extended $data) -ne (Join-Path $data 'relative-file')) { throw 'Absolute local DOS namespace link resolution failed' }
     # A timed-out elevated child may still be running. A second process must
     # fail without touching SCM/ACLs while the shared private lock is held.
     $operationLockPath=Join-Path $data 'service/windows-operation.lock'
@@ -214,6 +226,8 @@ try {
     try { Manage remove } catch { $profileBlocked=$true }
     if(-not $profileBlocked -or [IO.File]::ReadAllText($profilePayload) -ne 'preserve unfamiliar profile payload' -or -not (Test-Path -LiteralPath $journalPath)) { throw 'Unknown service-profile data was deleted or cleanup was not kept retryable' }
     if(-not (Test-Path -LiteralPath $sourceSentinel) -or -not (Test-Path -LiteralPath $oldSentinel)) { throw 'Refused profile cleanup affected model data' }
+    $pendingCleanup=[IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
+    if(@($pendingCleanup.grants).Count -ne 0 -or $pendingCleanup.protectedPaths -notcontains $oldModels -or $pendingCleanup.writableRoots -notcontains $oldModels) { throw 'Historical model/data protection was lost when ACL cleanup finished before a retry' }
     [IO.File]::Delete($profilePayload) # Remove only our intentional test payload.
     Manage remove
     if (Test-Path -LiteralPath $crashedRequest) { throw 'An interrupted app request file was retained' }

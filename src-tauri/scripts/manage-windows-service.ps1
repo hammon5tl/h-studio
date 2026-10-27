@@ -34,7 +34,7 @@ function Get-GrantMasks($Acl, [string]$Sid) {
     return $masks
 }
 function New-Journal {
-    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=@(); writableRoots=@() }
+    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=@(); writableRoots=@(); protectedPaths=@() }
 }
 function Read-Journal {
     Assert-PlainPath $journalPath
@@ -50,7 +50,11 @@ function Read-Journal {
     $roots=@($value.writableRoots | Where-Object { $_ })
     if ($roots.Count -gt 16384) { throw 'Runner writable-path journal is invalid' }
     foreach($root in $roots) { if($root -isnot [string] -or -not [IO.Path]::IsPathRooted($root)) { throw 'Runner writable-path journal contains an invalid path' } }
-    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=$grants; writableRoots=$roots }
+    $protected=@($value.protectedPaths | Where-Object { $_ }) + @($roots) + @($grants | ForEach-Object { $_.path })
+    $protected=@($protected | Sort-Object -Unique)
+    if($protected.Count -gt 16384) { throw 'Runner protected-path journal is invalid' }
+    foreach($path in $protected) { if($path -isnot [string] -or -not [IO.Path]::IsPathRooted($path)) { throw 'Runner protected-path journal contains an invalid path' } }
+    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=$grants; writableRoots=$roots; protectedPaths=$protected }
 }
 function Save-Journal {
     Assert-PlainPath ([IO.Path]::GetDirectoryName($journalPath))
@@ -58,7 +62,7 @@ function Save-Journal {
     $temporary = $journalPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     try {
         $bytes = [Text.Encoding]::UTF8.GetBytes(($script:journal | ConvertTo-Json -Depth 8 -Compress))
-        if ($bytes.Length -gt 2097152 -or @($script:journal.grants).Count -gt 16384 -or @($script:journal.writableRoots).Count -gt 16384) { throw 'Too many runner permission records; no further permissions were applied' }
+        if ($bytes.Length -gt 2097152 -or @($script:journal.grants).Count -gt 16384 -or @($script:journal.writableRoots).Count -gt 16384 -or @($script:journal.protectedPaths).Count -gt 16384) { throw 'Too many runner permission records; no further permissions were applied' }
         $stream = New-Object IO.FileStream($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough)
         try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
         if (Test-Path -LiteralPath $journalPath) { [IO.File]::Replace($temporary, $journalPath, [NullString]::Value) } else { [IO.File]::Move($temporary, $journalPath) }
@@ -69,6 +73,10 @@ function Add-PathAccess([string]$Path, [string]$Sid, [string]$Permission) {
     Assert-PlainPath $Path
     $item = Get-Item -Force -LiteralPath $Path
     $acl = Get-Acl -LiteralPath $Path
+    if($script:journal.protectedPaths -notcontains $item.FullName) {
+        $script:journal.protectedPaths += $item.FullName
+        Save-Journal
+    }
     $identity = New-Object Security.Principal.SecurityIdentifier($Sid)
     if ($Permission -eq 'Modify' -and $script:journal.writableRoots -notcontains $item.FullName) {
         $script:journal.writableRoots += $item.FullName
@@ -136,6 +144,8 @@ function Undo-Journal {
 function Add-LegacyCleanup([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     Assert-PlainPath $Path
+    $full=(Get-Item -LiteralPath $Path).FullName
+    if($script:journal.protectedPaths -notcontains $full) { $script:journal.protectedPaths += $full }
     $acl = Get-Acl -LiteralPath $Path
     foreach ($rule in $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
         if ($rule.IdentityReference.Value -eq $serviceSid -and $rule.AccessControlType -eq 'Allow') {
@@ -211,12 +221,27 @@ function Restore-ServiceOwnedFiles {
         }
     }
 }
+function Resolve-LocalLinkTarget([string]$Target, [string]$Parent) {
+    if(-not $Target) { return $null }
+    if($Target.StartsWith('\??\') -or $Target.StartsWith('\\?\')) {
+        $Target=$Target.Substring(4)
+        # Extended UNC/object namespace paths must never become apparently
+        # relative after prefix removal. Accept only an absolute DOS drive.
+        if($Target -notmatch '^[A-Za-z]:[\\/]') { return $null }
+    } elseif($Target.StartsWith('\') -or $Target.StartsWith('/') -or ($Target -match '^[A-Za-z]:' -and $Target -notmatch '^[A-Za-z]:[\\/]')) { return $null }
+    if(-not [IO.Path]::IsPathRooted($Target)) { $Target=Join-Path $Parent $Target }
+    return [IO.Path]::GetFullPath($Target).TrimEnd('\')
+}
 function Test-DefaultProfileCopy([IO.FileInfo]$File, [string]$Relative) {
     # SCM initializes a service profile from Windows' configured Default user
     # template. Image vendors may add ordinary files there (for example CI
     # tool configuration). A byte-identical copy is generated scaffolding;
     # changed/unrecognized payload and model formats remain protected.
-    if($File.Extension -match '^\.(?:gguf|safetensors|bin|pt|pth|onnx|pkl)$') { return $false }
+    $copiedTemplateCache=$Relative -match '^AppData\\Local\\Microsoft\\VisualStudio\\[0-9]+\.[0-9]+_[a-f0-9]+\\(?:Item|Project)TemplatesCache_\{[0-9a-f-]{36}\}\\cache\.bin$'
+    if($File.Extension -match '^\.(?:gguf|safetensors|pt|pth|onnx|pkl)$' -or ($File.Extension -eq '.bin' -and -not $copiedTemplateCache)) { return $false }
+    # The named Visual Studio template cache is eligible only for the same
+    # byte-for-byte Default-copy proof below; arbitrary binary/model files stay
+    # excluded, and protected model/data paths veto the entire profile first.
     $default=(Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -Name Default -ErrorAction Stop).Default
     $default=[Environment]::ExpandEnvironmentVariables([string]$default)
     if(-not $default -or -not [IO.Path]::IsPathRooted($default)) { return $false }
@@ -235,10 +260,8 @@ function Test-DefaultProfileCopy([IO.FileInfo]$File, [string]$Relative) {
         if(-not ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) { break }
         if($source.LinkType -ne 'SymbolicLink' -or @($source.Target).Count -ne 1) { return $false }
         $target=[string]@($source.Target)[0]
-        if($target.StartsWith('\??\') -or $target.StartsWith('\\?\')) { $target=$target.Substring(4) }
-        if(-not [IO.Path]::IsPathRooted($target)) { $target=Join-Path ([IO.Path]::GetDirectoryName($original)) $target }
-        $target=[IO.Path]::GetFullPath($target)
-        if(-not $target.StartsWith($default+'\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $target=Resolve-LocalLinkTarget $target ([IO.Path]::GetDirectoryName($original))
+        if(-not $target -or -not $target.StartsWith($default+'\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
         $original=$target
         $source=$null
     }
@@ -248,9 +271,8 @@ function Test-DefaultProfileCopy([IO.FileInfo]$File, [string]$Relative) {
 function Get-InternalLinkTarget($Entry, [string]$Root) {
     if($Entry.LinkType -notin @('Junction','SymbolicLink') -or @($Entry.Target).Count -ne 1) { return $null }
     $target=[string]@($Entry.Target)[0]
-    if($target.StartsWith('\??\') -or $target.StartsWith('\\?\')) { $target=$target.Substring(4) }
-    if(-not [IO.Path]::IsPathRooted($target)) { $target=Join-Path ([IO.Path]::GetDirectoryName($Entry.FullName)) $target }
-    $target=[IO.Path]::GetFullPath($target).TrimEnd('\')
+    $target=Resolve-LocalLinkTarget $target ([IO.Path]::GetDirectoryName($Entry.FullName))
+    if(-not $target) { return $null }
     $Root=[IO.Path]::GetFullPath($Root).TrimEnd('\')
     if(-not $target.StartsWith($Root+'\', [StringComparison]::OrdinalIgnoreCase)) { return $null }
     return $target.Substring($Root.Length+1)
@@ -287,7 +309,7 @@ function Remove-ServiceProfile {
     $expected = [IO.Path]::GetFullPath((Join-Path "$env:SystemRoot\ServiceProfiles" $name)).TrimEnd('\')
     if (-not $profilePath.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { throw "The runner's Windows profile uses an unexpected location; it was preserved: $profilePath" }
     Assert-PlainPath $profilePath
-    $protected = @($data, [string]$request.resources, [string]$request.executable) + @($request.readPaths) + @($request.writePaths) + @($script:journal.grants | ForEach-Object { $_.path })
+    $protected = @($data, [string]$request.resources, [string]$request.executable) + @($request.readPaths) + @($request.writePaths) + @($script:journal.grants | ForEach-Object { $_.path }) + @($script:journal.protectedPaths) + @($script:journal.writableRoots)
     foreach ($path in $protected) {
         if (-not $path) { continue }
         $full = [IO.Path]::GetFullPath([string]$path).TrimEnd('\')
@@ -386,7 +408,7 @@ if ($action -eq 'remove') {
     }
     if (-not $journalExisted -and $wasInstalled) {
         foreach ($path in @($data, [string]$request.resources, [string]$request.executable, [IO.Path]::GetDirectoryName([string]$request.executable)) + @($request.readPaths) + @($request.writePaths)) { Add-LegacyCleanup ([string]$path) }
-        if ($script:journal.grants.Count -gt 0) { Save-Journal }
+        Save-Journal
     }
     Restore-ServiceOwnedFiles
     # Cleanup precedes DeleteService: if a protected path cannot be restored,
