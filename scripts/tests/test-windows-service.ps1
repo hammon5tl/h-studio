@@ -87,8 +87,21 @@ function Manage([string]$Action, [bool]$Enabled=$false) {
     $request.enabled = $Enabled
     $base64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($request | ConvertTo-Json -Depth 8)))
     # A separate process reproduces the helper's actual `exit` semantics.
-    & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $helper -RequestBase64 $base64
-    if ($LASTEXITCODE -ne 0) { throw "Runner helper '$Action' failed with code $LASTEXITCODE" }
+    $output = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $helper -RequestBase64 $base64 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Runner helper '$Action' failed with code ${LASTEXITCODE}: $($output -join "`n")" }
+    foreach($line in $output) { Write-Host $line }
+}
+function Remove-OrPendingProfile {
+    try { Manage remove; return $false }
+    catch {
+        if($_.Exception.Message -notmatch 'Win32 (?:32|170):') { throw }
+        $pending=[IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
+        if($pending.registrationRemoved -ne $true -or @($pending.grants).Count -ne 0 -or (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw 'A Windows profile refusal did not retain proof of committed native/ACL removal' }
+        $profilePath=Join-Path "$env:SystemRoot\ServiceProfiles" $name
+        if(-not (Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'") -and -not (Test-Path -LiteralPath $profilePath) -and -not (Test-Path -LiteralPath "Registry::HKEY_USERS\$serviceSid")) { throw 'The profile refusal was not acknowledged by a remaining OS reference' }
+        Write-Host 'Verified: Windows retained the stopped service profile (sharing/in-use error). Registration and added ACLs are removed; cleanup remains pending until restart and an explicit app retry. This test does not perform a real reboot.'
+        return $true
+    }
 }
 function Read-Exactly([IO.Stream]$Stream, [int]$Count) {
     $buffer = New-Object byte[] $Count
@@ -234,24 +247,24 @@ try {
     $profilePayload=Join-Path $profileBeforeRemoval.LocalPath 'llama-deck-user-note.txt'
     [IO.File]::WriteAllText($profilePayload, 'preserve unfamiliar profile payload')
     $profileBlocked=$false
-    try { Manage remove } catch { $profileBlocked=$true }
+    try { Manage remove } catch { $profileBlocked=$_.Exception.Message.Contains('llama-deck-user-note.txt') }
     if(-not $profileBlocked -or [IO.File]::ReadAllText($profilePayload) -ne 'preserve unfamiliar profile payload' -or -not (Test-Path -LiteralPath $journalPath)) { throw 'Unknown service-profile data was deleted or cleanup was not kept retryable' }
     if(-not (Test-Path -LiteralPath $sourceSentinel) -or -not (Test-Path -LiteralPath $oldSentinel)) { throw 'Refused profile cleanup affected model data' }
     $pendingCleanup=[IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
-    if(@($pendingCleanup.grants).Count -ne 0 -or $pendingCleanup.protectedPaths -notcontains $oldModels -or $pendingCleanup.writableRoots -notcontains $oldModels) { throw 'Historical model/data protection was lost when ACL cleanup finished before a retry' }
+    if($pendingCleanup.registrationRemoved -ne $true -or @($pendingCleanup.grants).Count -ne 0 -or $pendingCleanup.protectedPaths -notcontains $oldModels -or $pendingCleanup.writableRoots -notcontains $oldModels) { throw 'Historical model/data protection was lost when ACL cleanup finished before a retry' }
     [IO.File]::Delete($profilePayload) # Remove only our intentional test payload.
-    Manage remove
-    if (Test-Path -LiteralPath $crashedRequest) { throw 'An interrupted app request file was retained' }
-    if (Test-Path -LiteralPath $crashedJournal) { throw 'An interrupted app journal transaction was retained' }
+    $cleanupPending=Remove-OrPendingProfile
+    if (-not $cleanupPending -and (Test-Path -LiteralPath $crashedRequest)) { throw 'An interrupted app request file was retained' }
+    if (-not $cleanupPending -and (Test-Path -LiteralPath $crashedJournal)) { throw 'An interrupted app journal transaction was retained' }
     if (-not (Test-Path -LiteralPath $unmanagedData)) { throw 'Unrelated data in the service metadata directory must be retained' }
     $modelFileRules=(Get-Acl -LiteralPath $sourceSentinel).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
     if (@($modelFileRules | Where-Object {$_.IdentityReference.Value -eq $serviceSid}).Count) { throw 'Inherited app-created permissions remained on a model file' }
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw 'Runner service removal did not finish' }
     if (-not (Test-Path -LiteralPath $sourceSentinel) -or -not (Test-Path -LiteralPath $oldSentinel) -or -not (Test-Path -LiteralPath $request.executable) -or -not (Test-Path -LiteralPath (Join-Path $data 'settings.json'))) { throw 'Service removal must retain models, settings and application source/build files' }
-    if (Test-Path -LiteralPath $journalPath) { throw 'The completed permissions journal must be removed' }
-    if (Test-Path -LiteralPath $operationLockPath) { throw 'Successful removal left its operation lock file' }
+    if (-not $cleanupPending -and (Test-Path -LiteralPath $journalPath)) { throw 'The completed permissions journal must be removed' }
+    if (-not $cleanupPending -and (Test-Path -LiteralPath $operationLockPath)) { throw 'Successful removal left its operation lock file' }
     if ([IO.File]::ReadAllText($serviceOwnedFile) -ne 'keep the daemon-created file contents' -or (Get-Acl -LiteralPath $serviceOwnedFile).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $ownerSid) { throw 'Service-owned file ownership was not restored without changing data' }
-    if (Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'") { throw 'The generated virtual service profile reference must be removed' }
+    if (-not $cleanupPending -and (Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'")) { throw 'The generated virtual service profile reference must be removed' }
     foreach ($path in $paths) {
         if ((Explicit-Acl $path) -ne $originalAcls[$path]) { throw "Service removal did not restore only its own ACL additions on $path" }
     }
@@ -259,11 +272,50 @@ try {
     # grant, rather than treating an empty/new journal as a legacy install.
     Manage install $true
     if ((Get-CimInstance Win32_Service -Filter "Name='$name'").StartMode -ne 'Auto') { throw 'First enable must install automatic startup in one transaction' }
-    Manage remove
-    Manage remove
+    $reinstalled=[IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
+    if($reinstalled.registrationRemoved -ne $false) { throw 'Reinstallation retained a stale committed-removal marker' }
+    $cleanupPending=Remove-OrPendingProfile
+    $cleanupPending=Remove-OrPendingProfile
     foreach ($path in $paths) { if ((Explicit-Acl $path) -ne $originalAcls[$path]) { throw "Repeated setup/removal changed preexisting ACLs on $path" } }
-    if ($PermissionsOnly) { Write-Output 'PASS: Native Windows ACL journal, historical paths, preexisting permissions, data preservation and repeated before-login setup/removal' }
-    else { Write-Output 'PASS: Windows install, scoped controls, named-pipe authentication, Start/Stop, before-login startup, historical ACL cleanup, preexisting permission/data preservation and repeated removal' }
+    # A separate synthetic, never-loaded Windows profile tests actual complete
+    # DeleteProfileW cleanup without pretending the hosted worker was rebooted.
+    # It uses a new random data-scoped service SID and an absent private path;
+    # no existing user/profile registration is modified and its hive never loads.
+    $originalRequest=$request
+    $freshData=Join-Path $root 'Never started service data'
+    New-Item -ItemType Directory -Path $freshData,(Join-Path $freshData 'service') | Out-Null
+    $freshAcl=Get-Acl -LiteralPath $freshData; $freshAcl.SetOwner($identity.User); Set-Acl -LiteralPath $freshData -AclObject $freshAcl
+    $freshDigest=$sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($ownerSid+[char]0+$freshData.ToLowerInvariant()))
+    $freshName='LlamaDeck-'+(($freshDigest[0..11] | ForEach-Object { $_.ToString('x2') }) -join '')
+    $freshSidOutput=& "$env:SystemRoot\System32\sc.exe" showsid $freshName
+    $freshSid=[Regex]::Match(($freshSidOutput -join "`n"), 'S-1-5-80-(?:[0-9]+-){4}[0-9]+').Value
+    if(-not $freshSid) { throw 'Cannot determine the unloaded fixture private service SID' }
+    $freshProfile=Join-Path "$env:SystemRoot\ServiceProfiles" $freshName
+    $freshProfileKey="Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$freshSid"
+    if((Get-Service -Name $freshName -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $freshProfile) -or (Test-Path -LiteralPath $freshProfileKey) -or (Test-Path -LiteralPath "Registry::HKEY_USERS\$freshSid")) { throw 'The synthetic unloaded profile fixture must not reuse an existing identity/path' }
+    $request=@{action='install';name=$freshName;ownerSid=$ownerSid;executable=$originalRequest.executable;dataDir=$freshData;resources=$originalRequest.resources;enabled=$false;readPaths=@($models);writePaths=@($models)}
+    try {
+        Manage install
+        $default=(Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -Name Default).Default
+        $default=[Environment]::ExpandEnvironmentVariables([string]$default)
+        New-Item -ItemType Directory -Path $freshProfile | Out-Null
+        Copy-Item -LiteralPath (Join-Path $default 'NTUSER.DAT') -Destination (Join-Path $freshProfile 'NTUSER.DAT')
+        New-Item -Path $freshProfileKey | Out-Null
+        New-ItemProperty -LiteralPath $freshProfileKey -Name ProfileImagePath -PropertyType ExpandString -Value $freshProfile | Out-Null
+        foreach($property in @('Flags','State','RefCount')) { New-ItemProperty -LiteralPath $freshProfileKey -Name $property -PropertyType DWord -Value 0 | Out-Null }
+        $freshSidValue=New-Object Security.Principal.SecurityIdentifier($freshSid)
+        $freshSidBytes=New-Object byte[] $freshSidValue.BinaryLength
+        $freshSidValue.GetBinaryForm($freshSidBytes,0)
+        New-ItemProperty -LiteralPath $freshProfileKey -Name Sid -PropertyType Binary -Value $freshSidBytes | Out-Null
+        $unloaded=Get-CimInstance Win32_UserProfile -Filter "SID='$freshSid'"
+        if(-not $unloaded -or $unloaded.Loaded -or $unloaded.LocalPath -ne $freshProfile) { throw 'The synthetic Windows profile fixture must be registered and genuinely unloaded' }
+        Manage remove
+        if((Get-Service -Name $freshName -ErrorAction SilentlyContinue) -or (Get-CimInstance Win32_UserProfile -Filter "SID='$freshSid'") -or (Test-Path -LiteralPath $freshProfile) -or (Test-Path -LiteralPath $freshProfileKey) -or (Test-Path -LiteralPath (Join-Path $freshData 'service/windows-acl-journal.json')) -or (Test-Path -LiteralPath (Join-Path $freshData 'service/windows-operation.lock'))) { throw 'Synthetic unloaded profile removal left managed Windows references' }
+        Manage remove
+        Write-Host 'Verified: actual DeleteProfileW completely removed a separate synthetic, unloaded private profile and its native service/ACL/journal references.'
+    } finally { $request=$originalRequest }
+    if ($PermissionsOnly) { Write-Output 'PASS: Native Windows ACL journal, historical paths, preexisting permissions, data preservation, native pending-profile handling and synthetic unloaded-profile cleanup' }
+    else { Write-Output 'PASS: Windows install, scoped controls, named-pipe authentication, Start/Stop, before-login startup, historical ACL cleanup, preexisting permission/data preservation, native pending-profile handling and synthetic unloaded-profile cleanup' }
 } finally {
     if ($service) { $service.Dispose() }
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Manage remove }

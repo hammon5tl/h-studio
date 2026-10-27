@@ -892,6 +892,7 @@ pub(super) async fn remove(state: CoreState) -> Result<SystemServiceStatus, Remo
         return Err(RemovalError {
             message,
             restore_login: !uncertain && restored.installed,
+            registration_removed: false,
         });
     }
     state
@@ -902,7 +903,7 @@ pub(super) async fn remove(state: CoreState) -> Result<SystemServiceStatus, Remo
         state
             .gui_service_uncertain
             .store(true, std::sync::atomic::Ordering::Release);
-        return Err(RemovalError { message: "macOS has not confirmed runner service removal. Check setup before starting it again.".into(), restore_login: false });
+        return Err(RemovalError { message: "macOS has not confirmed runner service removal. Check setup before starting it again.".into(), restore_login: false, registration_removed: false });
     }
     if let Err(error) = unix::wait_for_shutdown(&state.data_dir).await {
         result.warning = Some(format!(

@@ -9,9 +9,9 @@ startup preferences. Ordinary Stop preserves the installed integration.
 
 Validation of this iteration includes:
 
-- 49 frontend tests, TypeScript checks and a production frontend build.
-- 70 macOS Rust tests (four opt-in tests skipped) and Clippy with warnings denied.
-- 65 Linux Rust tests (five opt-in tests skipped) and Clippy with warnings denied
+- 52 frontend tests, TypeScript checks and a production frontend build.
+- 72 macOS Rust tests (four opt-in tests skipped) and Clippy with warnings denied.
+- 67 Linux Rust tests (five opt-in tests skipped) and Clippy with warnings denied
   in an isolated staging tree on Linux.
 - 130 sandboxed Linux helper scenarios and five macOS helper cleanup scenarios.
 - Browser fixtures exercise normal Start/Stop without installation, boot switch
@@ -25,8 +25,14 @@ Native Windows validation is tracked in the branch CI. It exercises actual SCM
 Start/Stop and virtual-account file access, exact ACL rollback, historical model
 paths, ownership restoration, operation serialization and profile cleanup.
 Earlier permission-only checks did not detect Windows keeping the profile loaded
-after Stop, so they are not evidence of complete profile removal. Final native
-results are recorded below when verified.
+after Stop, so they are not evidence of complete profile removal. A real started
+SCM fixture confirms `DeleteProfileW` can return `ERROR_SHARING_VIOLATION` (32)
+after service deletion, no live service-account process and ACL rollback. The
+app treats that as committed service removal with explicit pending cleanup,
+retaining a retryable journal and returning to desktop mode. It does not force
+registry unload or claim that locked profile files have disappeared. Final
+native results are recorded below when verified; a physical reboot and the
+interactive UAC dialog remain manual validation boundaries.
 
 ## Native-service architecture before the optional-service redesign
 

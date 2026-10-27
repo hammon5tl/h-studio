@@ -15,7 +15,11 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::c_void,
     io, mem,
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     ptr,
     sync::{
@@ -34,6 +38,7 @@ use windows_sys::Win32::{
 };
 
 const WARNING: &str = "Keep the app, runtime resources and model folders at their configured paths. Windows runs inference in a dedicated service account. Files encrypted for your personal Windows account, mapped network drives and removable disks may be unavailable before login.";
+const PENDING_CLEANUP_WARNING: &str = "The Windows runner service and its added permissions were removed. Cleanup of the generated private profile is unfinished; models and data were retained. Retry Settings > Danger zone > Uninstall service. If Windows reports the profile is in use, restart Windows before retrying.";
 const SERVICE_SCRIPT: &str = include_str!("../../scripts/manage-windows-service.ps1");
 const CONTROL_RIGHTS: u32 =
     SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP;
@@ -230,6 +235,79 @@ fn query(name: &str, rights: u32) -> Result<Option<NativeStatus>, String> {
         enabled: unsafe { (*config).dwStartType } == SERVICE_AUTO_START,
     }))
 }
+fn plain_file(path: &Path) -> io::Result<std::fs::Metadata> {
+    let mut current = Some(path);
+    while let Some(value) = current {
+        let metadata = std::fs::symlink_metadata(value)?;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other(
+                "Runner metadata must not cross a reparse point",
+            ));
+        }
+        current = value
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+    }
+    std::fs::metadata(path)
+}
+fn journal_proves_removed(value: &Value, name: &str, owner: &str) -> bool {
+    let private_sid = value["serviceSid"]
+        .as_str()
+        .and_then(|sid| sid.strip_prefix("S-1-5-80-"))
+        .is_some_and(|suffix| {
+            let parts: Vec<_> = suffix.split('-').collect();
+            parts.len() == 5 && parts.iter().all(|part| part.parse::<u32>().is_ok())
+        });
+    value["version"].as_u64() == Some(1)
+        && value["name"].as_str() == Some(name)
+        && value["ownerSid"].as_str() == Some(owner)
+        && private_sid
+        && value["registrationRemoved"].as_bool() == Some(true)
+        && value["grants"].as_array().is_some_and(Vec::is_empty)
+}
+fn registration_removed(data: &Path) -> bool {
+    let Ok((name, owner)) = identity(data) else {
+        return false;
+    };
+    let lock_path = data.join("service/windows-operation.lock");
+    let journal_path = data.join("service/windows-acl-journal.json");
+    if !plain_file(&lock_path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    // The helper uses the same exclusive share-mode lock. Keep it throughout
+    // the native/journal checks: a prior timed-out operation cannot be treated
+    // as committed while it is still mutating registration or permissions.
+    let Ok(_lock) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    if !matches!(
+        query(&name, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS),
+        Ok(None)
+    ) {
+        return false;
+    }
+    let pipe = wide(pipe_name(&name));
+    if unsafe { WaitNamedPipeW(pipe.as_ptr(), 1) } != 0
+        || unsafe { GetLastError() } != ERROR_FILE_NOT_FOUND
+    {
+        return false;
+    }
+    if !plain_file(&journal_path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 2 * 1024 * 1024)
+    {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(journal_path) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .is_ok_and(|value| journal_proves_removed(&value, &name, &owner))
+}
 fn status_sync(data: &Path) -> SystemServiceStatus {
     let mut status = SystemServiceStatus {
         supported: true,
@@ -240,7 +318,7 @@ fn status_sync(data: &Path) -> SystemServiceStatus {
         active: false,
         mode: "service".into(),
         reason: None,
-        warning: Some(WARNING.into()),
+        warning: None,
     };
     let name = match identity(data) {
         Ok((name, _)) => name,
@@ -251,6 +329,7 @@ fn status_sync(data: &Path) -> SystemServiceStatus {
     };
     match query(&name, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS) {
         Ok(Some(native)) => {
+            status.warning = Some(WARNING.into());
             status.installed = true;
             status.enabled = native.enabled;
             status.active = native.state != SERVICE_STOPPED;
@@ -259,7 +338,12 @@ fn status_sync(data: &Path) -> SystemServiceStatus {
         }
         Ok(None) if data.join("service/windows-acl-journal.json").is_file() => {
             status.installed = true;
-            status.reason = Some("Windows runner cleanup is unfinished. Turn off startup before login again to remove the remaining service references; models and data are preserved.".into());
+            if registration_removed(data) {
+                status.warning = Some(PENDING_CLEANUP_WARNING.into());
+                status.reason = Some("The native runner is removed; its private profile cleanup can be retried in Settings > Danger zone > Uninstall service.".into());
+            } else {
+                status.reason = Some("Windows runner cleanup is unfinished. Retry Settings > Danger zone > Uninstall service to remove the remaining service references; models and data are preserved.".into());
+            }
         }
         Ok(None) => status.reason = Some("Enable startup before login to install the Windows runner service. Ordinary runner controls do not need it.".into()),
         Err(error) => status.reason = Some(error),
@@ -279,7 +363,7 @@ pub(super) async fn system_status(data: &Path) -> SystemServiceStatus {
             active: false,
             mode: "service".into(),
             reason: Some(error.to_string()),
-            warning: Some(WARNING.into()),
+            warning: None,
         },
     }
 }
@@ -694,12 +778,19 @@ pub(super) async fn install(
     Ok(actual)
 }
 pub(super) async fn remove(state: CoreState) -> Result<SystemServiceStatus, RemovalError> {
-    manage(&state, "remove", false, true)
-        .await
-        .map_err(|message| RemovalError {
+    if let Err(message) = manage(&state, "remove", false, true).await {
+        let uncertain = state.gui_service_uncertain.load(Ordering::Acquire);
+        let directory = state.data_dir.clone();
+        let committed = !uncertain
+            && tokio::task::spawn_blocking(move || registration_removed(&directory))
+                .await
+                .unwrap_or(false);
+        return Err(RemovalError {
             message,
-            restore_login: !state.gui_service_uncertain.load(Ordering::Acquire),
-        })?;
+            restore_login: !uncertain && !committed,
+            registration_removed: committed,
+        });
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let status = system_status(&state.data_dir).await;
@@ -727,7 +818,7 @@ pub(super) async fn remove(state: CoreState) -> Result<SystemServiceStatus, Remo
             return Ok(status);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(RemovalError { message: "Windows is still removing the runner service. Close other Windows service management windows, then check setup again. Models and source files were retained.".into(), restore_login: false });
+            return Err(RemovalError { message: "Windows is still removing the runner service. Close other Windows service management windows, then check setup again. Models and source files were retained.".into(), restore_login: false, registration_removed: false });
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -1213,6 +1304,61 @@ async fn run_service(arguments: Arguments) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_committed_cleanup_requires_identity_and_revoked_grants() {
+        let name = "LlamaDeck-0123456789abcdef01234567";
+        let owner = "S-1-5-21-1-2-3-1000";
+        let valid = json!({"version":1,"name":name,"ownerSid":owner,
+            "serviceSid":"S-1-5-80-1-2-3-4-5","registrationRemoved":true,"grants":[]});
+        assert!(journal_proves_removed(&valid, name, owner));
+        for (key, value) in [
+            ("version", json!(2)),
+            ("name", json!("another")),
+            ("ownerSid", json!("another")),
+            ("serviceSid", json!(owner)),
+            ("registrationRemoved", json!(false)),
+            ("grants", json!([{"mask":1}])),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(!journal_proves_removed(&invalid, name, owner), "{key}");
+        }
+        let mut legacy = valid;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("registrationRemoved");
+        assert!(!journal_proves_removed(&legacy, name, owner));
+    }
+    #[test]
+    fn windows_committed_cleanup_requires_exclusive_helper_lock_and_no_native_owner() {
+        let directory =
+            std::env::temp_dir().join(format!("llama-deck-removal-proof-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(directory.join("service")).unwrap();
+        let (name, owner) = identity(&directory).unwrap();
+        let lock_path = directory.join("service/windows-operation.lock");
+        std::fs::write(&lock_path, []).unwrap();
+        let journal = json!({"version":1,"name":name,"ownerSid":owner,
+            "serviceSid":"S-1-5-80-1-2-3-4-5","registrationRemoved":true,"grants":[]});
+        std::fs::write(
+            directory.join("service/windows-acl-journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert!(registration_removed(&directory));
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+            .unwrap();
+        assert!(!registration_removed(&directory));
+        drop(held);
+        assert!(registration_removed(&directory));
+        std::fs::remove_file(&lock_path).unwrap();
+        assert!(!registration_removed(&directory));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[tokio::test]
     async fn windows_setup_persists_owner_defaults_without_changing_an_existing_configuration() {
         let directory = std::env::temp_dir().join(format!(

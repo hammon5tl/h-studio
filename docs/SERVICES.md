@@ -50,10 +50,18 @@ blocks Start until its result is reconciled, avoiding two competing runners.
   permissions. Removal reverses those additions on every recorded path,
   including model folders no longer in the library. Existing permissions and
   subsequent unrelated changes are retained. It removes its SCM registration,
-  journal and temporary files. Any generated virtual-account profile is removed
-  only when its identity, location, unloaded state and disposable contents are
-  verified. Unknown profile contents or selected model/data paths are retained
-  with an explicit error so they cannot be silently erased.
+  journal and temporary files. A generated virtual-account profile is passed to
+  Windows' profile-removal API only after its identity, location and disposable
+  contents are verified. Unknown profile contents or selected model/data paths
+  are retained with an explicit warning so they cannot be silently erased.
+
+Windows may keep a generated profile file in use after the service and its
+permissions have been removed. That native removal remains committed: the app
+restores desktop mode and shows the remaining cleanup in Settings. Restart
+Windows normally if requested, then retry cleanup from the Danger zone. Opening
+the app does not silently request elevation or reinstall the removed service.
+The cleanup record remains until the profile's files and OS references are
+confirmed gone. Unfamiliar profile data is retained for review.
 
 Old Windows installations without a journal can only recover known app/model
 paths. Their app-specific service SID identifies explicit grants to remove;

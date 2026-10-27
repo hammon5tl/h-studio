@@ -39,9 +39,13 @@ pub struct SystemServiceStatus {
     pub warning: Option<String>,
 }
 
+#[derive(Debug)]
 pub struct RemovalError {
     pub message: String,
     pub restore_login: bool,
+    /// Native registration, runtime ownership and granted access are confirmed
+    /// removed. Optional OS-generated profile cleanup may still need a retry.
+    pub registration_removed: bool,
 }
 
 pub fn daemon_available(data_dir: &Path) -> bool {
@@ -274,15 +278,25 @@ async fn remove_native(state: CoreState) -> Result<SystemServiceStatus, RemovalE
 }
 
 pub async fn remove(state: CoreState) -> Result<SystemServiceStatus, RemovalError> {
-    let mut result = remove_native(state.clone()).await?;
-    if result.installed
-        || daemon_available(&state.data_dir)
-        || system_status(&state.data_dir).await.active
-    {
+    let (mut result, registration_removed) = match remove_native(state.clone()).await {
+        Ok(result) => (result, false),
+        Err(error) if error.registration_removed => {
+            state.log("warning", error.message.clone());
+            let status = system_status(&state.data_dir).await;
+            let status =
+                committed_removal_status(status, daemon_available(&state.data_dir), error)?;
+            (status, true)
+        }
+        Err(error) => return Err(error),
+    };
+    if (!registration_removed && result.installed) || daemon_available(&state.data_dir) || {
+        let native = system_status(&state.data_dir).await;
+        native.active || native.enabled
+    } {
         state
             .gui_service_uncertain
             .store(true, std::sync::atomic::Ordering::Release);
-        return Err(RemovalError { message: "System service removal has not finished. Wait for the runner to exit before using desktop mode or retrying cleanup.".into(), restore_login: false });
+        return Err(RemovalError { message: "System service removal has not finished. Wait for the runner to exit before using desktop mode or retrying cleanup.".into(), restore_login: false, registration_removed: false });
     }
     #[cfg(unix)]
     {
@@ -305,6 +319,91 @@ pub async fn remove(state: CoreState) -> Result<SystemServiceStatus, RemovalErro
     result.setup_required = false;
     result.mode = "desktop".into();
     Ok(result)
+}
+
+fn committed_removal_status(
+    mut status: SystemServiceStatus,
+    daemon: bool,
+    mut error: RemovalError,
+) -> Result<SystemServiceStatus, RemovalError> {
+    if !error.registration_removed || daemon || status.active || status.enabled {
+        // A cleanup error is not evidence that inference ownership changed.
+        error.registration_removed = false;
+        return Err(error);
+    }
+    status.warning = Some(match status.warning {
+        Some(previous) => format!("Desktop inference is available. {previous}"),
+        None => "The system runner and its access permissions were removed. Windows profile cleanup is pending. Desktop inference is available; review Activity and retry cleanup from Settings.".into(),
+    });
+    status.control_ready = false;
+    status.setup_required = false;
+    status.mode = "desktop".into();
+    Ok(status)
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    fn pending_status() -> SystemServiceStatus {
+        SystemServiceStatus {
+            supported: true,
+            setup_required: true,
+            control_ready: false,
+            installed: true, // Retained cleanup journal remains discoverable.
+            enabled: false,
+            active: false,
+            mode: "service".into(),
+            reason: None,
+            warning: Some(
+                "Profile cleanup is pending: the generated profile is still loaded".into(),
+            ),
+        }
+    }
+
+    fn cleanup_error(registration_removed: bool) -> RemovalError {
+        RemovalError {
+            message: "Windows retained the generated account profile".into(),
+            restore_login: false,
+            registration_removed,
+        }
+    }
+
+    #[test]
+    fn committed_registration_removal_returns_desktop_mode_with_pending_cleanup_visible() {
+        let status =
+            committed_removal_status(pending_status(), false, cleanup_error(true)).unwrap();
+        assert!(
+            status.installed,
+            "Keep retained cleanup discoverable in Settings"
+        );
+        assert!(
+            !status.enabled && !status.active && !status.control_ready && !status.setup_required
+        );
+        assert_eq!(status.mode, "desktop");
+        let warning = status.warning.unwrap();
+        assert!(warning.contains("profile is still loaded"));
+        assert!(warning.contains("cleanup is pending"));
+        assert!(warning.contains("Desktop inference is available"));
+    }
+
+    #[test]
+    fn an_unproven_or_still_owned_registration_cannot_switch_to_desktop() {
+        let mut active = pending_status();
+        active.active = true;
+        let mut enabled = pending_status();
+        enabled.enabled = true;
+        for (status, daemon, committed) in [
+            (pending_status(), false, false),
+            (pending_status(), true, true),
+            (active, false, true),
+            (enabled, false, true),
+        ] {
+            let error =
+                committed_removal_status(status, daemon, cleanup_error(committed)).unwrap_err();
+            assert!(!error.registration_removed);
+        }
+    }
 }
 
 /// Prepare only the operating-system integration. This never starts inference.
@@ -1455,14 +1554,17 @@ mod linux {
             .map_err(|error| RemovalError {
                 message: error.to_string(),
                 restore_login: true,
+                registration_removed: false,
             })?
             .map_err(|message| RemovalError {
                 message,
                 restore_login: true,
+                registration_removed: false,
             })?;
         let binary = pkexec().ok_or_else(|| RemovalError {
             message: "PolicyKit is unavailable".into(),
             restore_login: true,
+            registration_removed: false,
         })?;
         let mut command = tokio::process::Command::new(binary);
         command
@@ -1477,13 +1579,14 @@ mod linux {
                 return Err(RemovalError {
                     message: format!("Cannot start service removal: {error}"),
                     restore_login: true,
+                    registration_removed: false,
                 })
             }
             Err(_) => {
                 state
                     .gui_service_uncertain
                     .store(true, std::sync::atomic::Ordering::Release);
-                return Err(RemovalError { message: "Service removal timed out and its final state could not be confirmed. Login startup is temporarily disabled. Wait for the operation to finish, then retry removal or check runner setup.".into(), restore_login: false });
+                return Err(RemovalError { message: "Service removal timed out and its final state could not be confirmed. Login startup is temporarily disabled. Wait for the operation to finish, then retry removal or check runner setup.".into(), restore_login: false, registration_removed: false });
             }
         };
         if !output.status.success() {
@@ -1508,6 +1611,7 @@ mod linux {
                     format!("The runner service was not removed: {message}")
                 },
                 restore_login: !uncertain,
+                registration_removed: false,
             });
         }
         state

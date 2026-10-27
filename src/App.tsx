@@ -45,6 +45,7 @@ import {
   hasDesktopStartupDraft,
   runnerControlState,
 } from "./lib/runnerControls";
+import { serviceRemovalAllowsDesktopRunner } from "./lib/serviceRemoval";
 import "./styles.css";
 type Page =
   | "overview"
@@ -224,8 +225,8 @@ export default function App() {
     setServiceStatusChecking(false);
     try {
       const status = await api.uninstallRunnerService();
-      if (status.installed)
-        throw new Error("The runner service is still installed. Try again.");
+      if (!serviceRemovalAllowsDesktopRunner(status))
+        throw new Error(status.reason || status.warning || "The runner service is still installed. Try again.");
       let warning = status.warning || null;
       try {
         const updated = await api.getSettings();
@@ -1533,9 +1534,9 @@ export default function App() {
                           async () => {
                             let failed = false;
                             let failure: unknown;
+                            let result: SystemServiceStatus | undefined;
                             try {
-                              const result =
-                                await api.installSystemService(enabled);
+                              result = await api.installSystemService(enabled);
                               if (result) setServiceStatus(result);
                             } catch (error) {
                               failed = true;
@@ -1555,10 +1556,9 @@ export default function App() {
                               await refreshServices();
                             }
                             if (failed) throw failure;
+                            if (result?.warning) notify(result.warning, true);
+                            else notify(enabled ? "Boot startup enabled." : "Boot startup disabled.");
                           },
-                          enabled
-                            ? "Boot startup enabled."
-                            : "Boot startup disabled.",
                         );
                       }}
                     />
@@ -2370,7 +2370,7 @@ export default function App() {
                   <Panel title="Danger zone" icon="alert" className="danger-zone">
                     <Setting
                       title="Uninstall runner service"
-                      description="Remove the system service, its startup entries and its permissions. The app-managed runner remains available. Models, settings and downloads are kept."
+                      description={serviceStatus.warning || "Remove the system service, its startup entries and its permissions. The app-managed runner remains available. Models, settings and downloads are kept."}
                     >
                       <Button
                         icon="trash"

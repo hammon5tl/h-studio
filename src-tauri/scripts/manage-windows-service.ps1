@@ -34,7 +34,7 @@ function Get-GrantMasks($Acl, [string]$Sid) {
     return $masks
 }
 function New-Journal {
-    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=@(); writableRoots=@(); protectedPaths=@() }
+    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; registrationRemoved=$false; grants=@(); writableRoots=@(); protectedPaths=@() }
 }
 function Read-Journal {
     Assert-PlainPath $journalPath
@@ -42,6 +42,7 @@ function Read-Journal {
     if ((Get-Item -LiteralPath $journalPath).Length -gt 2097152) { throw 'Runner permission journal is too large; existing permissions were retained' }
     $value = [IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
     if ($value.version -ne 1 -or $value.name -ne $name -or $value.ownerSid -ne $ownerSid -or $value.serviceSid -ne $serviceSid -or @($value.grants).Count -gt 16384) { throw 'Runner permission journal identity is invalid; existing permissions were retained' }
+    if($null -ne $value.registrationRemoved -and $value.registrationRemoved -isnot [bool]) { throw 'Runner cleanup progress is invalid; existing permissions were retained' }
     $grants = @()
     foreach ($entry in @($value.grants)) {
         if (-not $entry.path -or $entry.inheritance -notin @(0,1,2,3) -or $entry.propagation -notin @(0,1,2,3) -or [int64]$entry.mask -le 0 -or [int64]$entry.mask -gt 2032127 -or [int64]$entry.after -lt 0 -or [int64]$entry.after -gt 2032127) { throw 'Runner permission journal entry is invalid; existing permissions were retained' }
@@ -54,7 +55,7 @@ function Read-Journal {
     $protected=@($protected | Sort-Object -Unique)
     if($protected.Count -gt 16384) { throw 'Runner protected-path journal is invalid' }
     foreach($path in $protected) { if($path -isnot [string] -or -not [IO.Path]::IsPathRooted($path)) { throw 'Runner protected-path journal contains an invalid path' } }
-    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; grants=$grants; writableRoots=$roots; protectedPaths=$protected }
+    return @{ version=1; name=$name; ownerSid=$ownerSid; serviceSid=$serviceSid; registrationRemoved=($value.registrationRemoved -eq $true); grants=$grants; writableRoots=$roots; protectedPaths=$protected }
 }
 function Save-Journal {
     Assert-PlainPath ([IO.Path]::GetDirectoryName($journalPath))
@@ -298,16 +299,25 @@ function Remove-ServiceProfile {
     # SCM can create a profile for its virtual account, but it is not a SAM
     # user account. Use Windows' profile provider only for this exact private
     # service SID, never delete a similarly named user or an arbitrary folder.
+    $expected = [IO.Path]::GetFullPath((Join-Path "$env:SystemRoot\ServiceProfiles" $name)).TrimEnd('\')
     $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop
-    if (-not $profile) { return }
+    if (-not $profile) {
+        # A failed Windows deletion may already have removed the provider's
+        # registration while leaving a locked directory/hive. A retry must not
+        # mistake that partial state for complete cleanup.
+        $hive=(Test-Path -LiteralPath "Registry::HKEY_USERS\$serviceSid") -or (Test-Path -LiteralPath "Registry::HKEY_USERS\${serviceSid}_Classes")
+        $registered=Test-Path -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$serviceSid"
+        if(-not $hive -and -not $registered -and -not (Test-Path -LiteralPath $expected)) { return }
+        $profile=[pscustomobject]@{LocalPath=$expected; Loaded=$hive; RefCount=$null}
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while ($profile.Loaded -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 150
-        $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop
-        if (-not $profile) { return }
+        $updated = Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop
+        if ($updated) { $profile=$updated }
+        else { $profile.Loaded=(Test-Path -LiteralPath "Registry::HKEY_USERS\$serviceSid") -or (Test-Path -LiteralPath "Registry::HKEY_USERS\${serviceSid}_Classes") }
     }
     $profilePath = [IO.Path]::GetFullPath([string]$profile.LocalPath).TrimEnd('\')
-    $expected = [IO.Path]::GetFullPath((Join-Path "$env:SystemRoot\ServiceProfiles" $name)).TrimEnd('\')
     if (-not $profilePath.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { throw "The runner's Windows profile uses an unexpected location; it was preserved: $profilePath" }
     Assert-PlainPath $profilePath
     $protected = @($data, [string]$request.resources, [string]$request.executable) + @($request.readPaths) + @($request.writePaths) + @($script:journal.grants | ForEach-Object { $_.path }) + @($script:journal.protectedPaths) + @($script:journal.writableRoots)
@@ -345,10 +355,6 @@ function Remove-ServiceProfile {
     # the documented profile lifecycle API directly; that flag is diagnostic,
     # not a reason to manipulate registry handles owned by Windows. Never force
     # an unload or close another process' handles when Windows refuses removal.
-    foreach($process in Get-CimInstance Win32_Process) {
-        $owner=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction SilentlyContinue
-        if($owner.ReturnValue -eq 0 -and $owner.Sid -eq $serviceSid) { throw 'A runner service process is still exiting. Wait and retry removal; all profile files were preserved' }
-    }
     Enable-OwnershipRestore
     try { [LlamaDeckOwnershipRestore]::DeletePrivateProfile($serviceSid,$profilePath) }
     catch { throw "Private runner profile cleanup is incomplete (Loaded=$($profile.Loaded), RefCount=$($profile.RefCount)). $($_.Exception.Message). Its permission journal was retained for a safe retry" }
@@ -389,6 +395,8 @@ $journalExisted = Test-Path -LiteralPath $journalPath
 $script:journal = Read-Journal
 if ($action -eq 'access') {
     if (-not $service) { throw 'Install before-login startup before granting its model access' }
+    $script:journal.registrationRemoved=$false
+    Save-Journal
     Add-PathAccess $data $serviceSid 'Modify'
     Add-PathAccess ([string]$request.resources) $serviceSid 'ReadAndExecute'
     Add-PathAccess ([string]$request.executable) $serviceSid 'ReadAndExecute'
@@ -424,8 +432,16 @@ if ($action -eq 'remove') {
         if([DateTime]::UtcNow -ge $deleteDeadline) { throw 'Windows is still releasing the deleted runner service. Retry cleanup after closing other service-management windows' }
         Start-Sleep -Milliseconds 150
     } while($true)
-    # SCM retains the service account/profile while its registration exists.
-    # Delete that registration before waiting for the OS-generated profile.
+    # Persist a separate committed boundary: the registration and all tracked
+    # ACL deltas are gone, and no process still uses this private identity. A
+    # later profile refusal must not put the app back into the deleted service.
+    foreach($process in Get-CimInstance Win32_Process) {
+        $owner=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+        if($owner.ReturnValue -eq 0 -and $owner.Sid -eq $serviceSid) { throw 'A runner service process is still exiting. Wait and retry removal; all profile files were preserved' }
+    }
+    if($script:journal.grants.Count -ne 0) { throw 'Runner permissions remain; cleanup cannot switch to desktop mode yet' }
+    $script:journal.registrationRemoved=$true
+    Save-Journal
     Remove-ServiceProfile
     if (Test-Path -LiteralPath $journalPath) { Remove-Item -Force -LiteralPath $journalPath }
     # Interrupted GUI shutdown may have left fixed-format helper/request files.
@@ -442,6 +458,8 @@ if ($action -eq 'remove') {
 }
 if ($action -eq 'startup') {
     if (-not $service) { throw 'The runner service is not installed' }
+    $script:journal.registrationRemoved=$false
+    Save-Journal
     $startup = if ($request.enabled) { 'auto' } else { 'demand' }
     Invoke-Sc -ScArguments @('config', $name, 'start=', $startup)
     exit 0
@@ -473,6 +491,8 @@ if (-not $journalExisted) {
     Save-Journal
 }
 $initialGrantCount = $script:journal.grants.Count
+$script:journal.registrationRemoved=$false
+Save-Journal
 try {
     if ($service) {
         $existing = Get-CimInstance Win32_Service -Filter "Name='$name'"

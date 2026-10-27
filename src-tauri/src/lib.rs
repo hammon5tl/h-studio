@@ -1095,7 +1095,10 @@ async fn remove_boot_service(
         state.adopt_settings(settings)?;
         let warning = format!("The system service was removed, but startup preferences could not be saved: {error}. Save Settings before closing the app.");
         state.log("warning", warning.clone());
-        status.warning = Some(warning);
+        status.warning = Some(match status.warning {
+            Some(previous) => format!("{previous}. {warning}"),
+            None => warning,
+        });
     }
     if let Err(error) = set_login_startup(app, state.settings_snapshot()?.app_autostart).await {
         let warning = format!("The system service was removed, but the app's login entry could not be reconciled: {error}");
