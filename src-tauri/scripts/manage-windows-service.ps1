@@ -245,6 +245,32 @@ function Test-DefaultProfileCopy([IO.FileInfo]$File, [string]$Relative) {
     if(-not $source -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $source.Length -ne $File.Length) { return $false }
     return (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash
 }
+function Get-InternalLinkTarget($Entry, [string]$Root) {
+    if($Entry.LinkType -notin @('Junction','SymbolicLink') -or @($Entry.Target).Count -ne 1) { return $null }
+    $target=[string]@($Entry.Target)[0]
+    if($target.StartsWith('\??\') -or $target.StartsWith('\\?\')) { $target=$target.Substring(4) }
+    if(-not [IO.Path]::IsPathRooted($target)) { $target=Join-Path ([IO.Path]::GetDirectoryName($Entry.FullName)) $target }
+    $target=[IO.Path]::GetFullPath($target).TrimEnd('\')
+    $Root=[IO.Path]::GetFullPath($Root).TrimEnd('\')
+    if(-not $target.StartsWith($Root+'\', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    return $target.Substring($Root.Length+1)
+}
+function Test-DefaultProfileLink($Entry, [string]$Relative, [string]$ProfileTarget) {
+    $default=(Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -Name Default -ErrorAction Stop).Default
+    $default=[Environment]::ExpandEnvironmentVariables([string]$default)
+    if(-not $default -or -not [IO.Path]::IsPathRooted($default)) { return $false }
+    $default=[IO.Path]::GetFullPath($default).TrimEnd('\')
+    Assert-PlainPath $default
+    $original=Join-Path $default $Relative
+    Assert-PlainPath ([IO.Path]::GetDirectoryName($original))
+    $source=Get-Item -Force -LiteralPath $original -ErrorAction SilentlyContinue
+    if(-not $source) { return $false }
+    if(-not ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $source.LinkType -ne $Entry.LinkType) { return $false }
+    $sourceTarget=Get-InternalLinkTarget $source $default
+    # Both are links to the same relative place within their own profile root.
+    # Neither link is followed; a changed or external target is never accepted.
+    return $sourceTarget -and $sourceTarget.Equals($ProfileTarget,[StringComparison]::OrdinalIgnoreCase)
+}
 function Remove-ServiceProfile {
     # SCM can create a profile for its virtual account, but it is not a SAM
     # user account. Use Windows' profile provider only for this exact private
@@ -278,11 +304,10 @@ function Remove-ServiceProfile {
                     # such as Application Data -> AppData/Roaming. Accept only
                     # known scaffold names pointing within this exact private
                     # profile, and never traverse the link during validation.
-                    if($entry.LinkType -ne 'Junction' -or $relative -notmatch '^(?:Application Data|Cookies|Local Settings|My Documents|NetHood|PrintHood|Recent|SendTo|Start Menu|Templates|AppData\\Local\\(?:Application Data|History|Temporary Internet Files)|Documents\\(?:My Music|My Pictures|My Videos))$' -or @($entry.Target).Count -ne 1) { throw "The runner profile contains an unfamiliar link; its files were preserved: $($entry.FullName)" }
-                    $target=[string]@($entry.Target)[0]
-                    if($target.StartsWith('\??\') -or $target.StartsWith('\\?\')) { $target=$target.Substring(4) }
-                    $target=[IO.Path]::GetFullPath($target).TrimEnd('\')
-                    if(-not $target.StartsWith($profilePath+'\', [StringComparison]::OrdinalIgnoreCase)) { throw "The runner profile links to data outside its directory; all files were preserved: $($entry.FullName)" }
+                    $target=Get-InternalLinkTarget $entry $profilePath
+                    if(-not $target) { throw "The runner profile links to data outside its directory or uses an unfamiliar link; all files were preserved: $($entry.FullName)" }
+                    $known=$entry.LinkType -eq 'Junction' -and $relative -match '^(?:Application Data|Cookies|Local Settings|My Documents|NetHood|PrintHood|Recent|SendTo|Start Menu|Templates|AppData\\Local\\(?:Application Data|History|Temporary Internet Files)|Documents\\(?:My Music|My Pictures|My Videos))$'
+                    if(-not $known -and -not (Test-DefaultProfileLink $entry $relative $target)) { throw "The runner profile contains a link that differs from its Windows template; its files were preserved: $($entry.FullName)" }
                     continue
                 }
                 Assert-PlainPath $entry.FullName
