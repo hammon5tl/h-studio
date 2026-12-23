@@ -542,14 +542,18 @@ impl Library {
                     windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
                 )
             };
-            (!handle.is_null()).then_some(Self(handle as usize))
+            // Construct an owning handle only after LoadLibraryExW succeeds. then_some
+            // eagerly constructs and drops its argument on failure, invoking FreeLibrary(NULL).
+            (!handle.is_null()).then(|| Self(handle as usize))
         }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
             let path = CString::new(path.as_os_str().as_bytes()).ok()?;
             let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            (!handle.is_null()).then_some(Self(handle as usize))
+            // Construct an owning handle only after dlopen succeeds. then_some eagerly
+            // constructs and drops its argument on failure, invoking dlclose(NULL).
+            (!handle.is_null()).then(|| Self(handle as usize))
         }
     }
     #[cfg(windows)]
@@ -562,7 +566,9 @@ impl Library {
                 windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         };
-        (!handle.is_null()).then_some(Self(handle as usize))
+        // Construct an owning handle only after LoadLibraryExW succeeds. then_some
+        // eagerly constructs and drops its argument on failure, invoking FreeLibrary(NULL).
+        (!handle.is_null()).then(|| Self(handle as usize))
     }
     unsafe fn symbol<T: Copy>(&self, name: &CStr) -> Option<T> {
         #[cfg(unix)]
@@ -612,6 +618,15 @@ mod tests {
         assert!(child.try_wait().unwrap().is_some());
     }
     use super::*;
+    #[test]
+    fn missing_library_returns_none_without_crashing() {
+        assert!(Library::path(Path::new(
+            "/nonexistent/libh_studio_missing_library_test.so"
+        ))
+        .is_none());
+        #[cfg(windows)]
+        assert!(Library::system("h_studio_missing_library_test.dll").is_none());
+    }
     #[test]
     fn versions_require_a_minor_and_unknown_user_paths_are_not_trusted() {
         assert_eq!(version("13.4.1"), Some((13, 4)));
