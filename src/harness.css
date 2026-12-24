@@ -385,6 +385,16 @@
 .agent-composer-model-row .tooltip-trigger {
   min-width: 0;
 }
+.agent-composer-editing {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 var(--space-2);
+  color: var(--muted);
+  font-size: var(--font-control);
+}
+.agent-composer-editing > svg { flex: none; }
+.agent-composer-editing > .tooltip-trigger { margin-left: auto; }
 .agent-composer textarea {
   resize: none;
   background: transparent;

@@ -59,6 +59,7 @@ export interface AgentMessage {
   compactionStatus?: "running" | "completed" | "failed" | "cancelled";
   compactionTrigger?: {reason: string; contextTokens: number; thresholdTokens: number; inputTokens: number; outputTokens: number; estimated: boolean; finishReason?: string};
   generationFinishReason?: string;
+  tokensPerSecond?: number;
   modelLoadStatus?: "loading" | "ready" | "failed" | "cancelled";
   modelLoadProgress?: number;
   modelLoadStage?: import("./modelLoadProgress").ModelLoadStage;

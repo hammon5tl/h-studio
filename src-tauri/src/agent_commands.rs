@@ -364,9 +364,10 @@ pub async fn agent_send(
     id: String,
     text: String,
     attachments: Option<Vec<crate::agent_attachments::AttachmentUpload>>,
+    replace: Option<String>,
 ) -> Result<String, String> {
-    if let Some(result) = forward_agent(&manager, "agent_send", json!({"id":id,"text":text,"attachments":attachments})).await { return result; }
-    send_from_client(Some(app), &state, &manager, id, text, attachments).await
+    if let Some(result) = forward_agent(&manager, "agent_send", json!({"id":id,"text":text,"attachments":attachments,"replace":replace})).await { return result; }
+    send_from_client(Some(app), &state, &manager, id, text, attachments, replace).await
 }
 pub async fn send_from_client(
     app: Option<tauri::AppHandle>,
@@ -375,10 +376,11 @@ pub async fn send_from_client(
     id: String,
     text: String,
     attachments: Option<Vec<crate::agent_attachments::AttachmentUpload>>,
+    replace: Option<String>,
 ) -> Result<String, String> {
     let recorder = manager.clone();
     let failed_id = id.clone();
-    let result = send_request(app, state, manager, id, text, attachments.unwrap_or_default()).await;
+    let result = send_request(app, state, manager, id, text, attachments.unwrap_or_default(), replace).await;
     if let Err(error) = &result {
         let error = error.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -396,6 +398,7 @@ async fn send_request(
     id: String,
     text: String,
     attachments: Vec<crate::agent_attachments::AttachmentUpload>,
+    replace: Option<String>,
 ) -> Result<String, String> {
     let _operation = if app.is_some() { Some(manager.begin_local_operation()?) } else { None };
     if state
@@ -419,6 +422,9 @@ async fn send_request(
             .await.map_err(|error| error.to_string())??
     } else { session };
     if session.uses_image_profile() {
+        if replace.is_some() {
+            return Err("Image prompts cannot be replaced. Send a new one to keep both images.".into());
+        }
         if !state.is_runner_running() {
             return Err("Start the provider before generating an image.".into());
         }
@@ -446,7 +452,7 @@ async fn send_request(
             }
         }
         let target = manager.providers.target(external_id)?;
-        return send_with_files(manager, app, id, text, target, attachments).await;
+        return send_with_files(manager, app, id, text, target, attachments, replace).await;
     }
     let owner = state.clone();
     let alias = session.profile_alias.clone();
@@ -492,7 +498,7 @@ async fn send_request(
     target.profile_id = Some(profile.id);
     target.image_input = image_input;
     target.tool_calls = tool_calls;
-    send_with_files(manager, app, id, text, target, attachments).await
+    send_with_files(manager, app, id, text, target, attachments, replace).await
 }
 
 async fn send_with_files(
@@ -502,9 +508,10 @@ async fn send_with_files(
     text: String,
     target: AgentTarget,
     attachments: Vec<crate::agent_attachments::AttachmentUpload>,
+    replace: Option<String>,
 ) -> Result<String, String> {
     let manager = manager.clone();
-    tauri::async_runtime::spawn_blocking(move || manager.send_with_attachments(app, id, text, target, attachments))
+    tauri::async_runtime::spawn_blocking(move || manager.send_with_attachments(app, id, text, target, attachments, replace))
         .await.map_err(|error| error.to_string())?
 }
 

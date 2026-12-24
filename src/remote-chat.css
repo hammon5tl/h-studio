@@ -136,6 +136,6 @@ html.remote-chat-document { height: auto; min-height: 100%; overflow: visible; -
 
 @media (max-width: 760px) { .remote-chat-main .agent-scroll-bottom { top:-56px; width:44px; height:44px; }
   .remote-chat-floating-controls > .button { width:44px; height:44px; }
-  .remote-chat-app .agent-message-actions .button { width:36px; height:36px; min-width:36px; min-height:36px; flex-basis:36px; }
+  .remote-chat-app :is(.agent-message-actions, .agent-composer-editing) .button { width:36px; height:36px; min-width:36px; min-height:36px; flex-basis:36px; }
   .remote-chat-app .agent-message.user { margin-bottom:44px; }
 }

@@ -530,11 +530,11 @@ mod tests {
         let mut config = chat.config;
         config.image_size = Some(crate::image_tasks::ImageSize { width: 384, height: 256 });
         manager.configure(&chat.id, selection.into(), config).unwrap();
-        let error = crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "Coast at dawn".into(), None).await.unwrap_err();
+        let error = crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "Coast at dawn".into(), None, None).await.unwrap_err();
         assert!(error.contains("Start the provider"), "{error}");
         assert!(!state.image_active.load(std::sync::atomic::Ordering::Acquire));
         state.start_runner().unwrap();
-        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "Coast at dawn".into(), None).await.unwrap();
+        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "Coast at dawn".into(), None, None).await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let session = manager.get(&chat.id).unwrap();
@@ -601,7 +601,7 @@ mod tests {
 
         // Stop cancels a desktop/shared-chat image just as it cancels an API
         // image, waits for its child and admission, and permits a clean restart.
-        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "cancel".into(), None).await.unwrap();
+        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "cancel".into(), None, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while state.image_jobs.snapshot().is_none() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -668,7 +668,7 @@ mod tests {
 
         // A native provider exit also cancels an image without any frontend
         // polling or an explicit CoreState Stop request.
-        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "cancel".into(), None).await.unwrap();
+        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "cancel".into(), None, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while state.image_jobs.snapshot().is_none() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -709,7 +709,7 @@ mod tests {
             .headers(private_headers.clone()).json(&request).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert!(private_output["data"][0]["b64_json"].as_str().is_some());
         let upload = serde_json::from_value(json!({"fileName":"reference.png","dataBase64":STANDARD.encode(&png)})).unwrap();
-        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "Edit this coast".into(), Some(vec![upload])).await.unwrap();
+        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "Edit this coast".into(), Some(vec![upload]), None).await.unwrap();
         let edited = tokio::time::timeout(Duration::from_secs(5), async {
             loop { let session = manager.get(&chat.id).unwrap(); if session.status != "running" { break session; }
                 tokio::time::sleep(Duration::from_millis(20)).await; }
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(client.post(format!("{owner_endpoint}{}", crate::image_api::GENERATIONS_PATH))
             .headers(private_headers).json(&request).send().await.unwrap().status(), StatusCode::NOT_FOUND,
             "a stale image alias must not select a replacement configuration");
-        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "After rename".into(), None).await.unwrap();
+        crate::agent_commands::send_from_client(None, &state, &manager, chat.id.clone(), "After rename".into(), None, None).await.unwrap();
         let renamed_chat = tokio::time::timeout(Duration::from_secs(5), async {
             loop { let session = manager.get(&chat.id).unwrap(); if session.status != "running" { break session; }
                 tokio::time::sleep(Duration::from_millis(20)).await; }

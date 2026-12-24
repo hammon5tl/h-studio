@@ -174,7 +174,7 @@ async fn empty_provider_transitions_to_first_profile_without_loading_until_reque
     assert!(status.is_success(),"{status}: {output}");
     assert!(observed_private_work,"Home must report in-progress private model inference");
     async fn complete(state:&CoreState,manager:&std::sync::Arc<crate::agent::AgentManager>,id:&str) -> crate::agent::AgentSession {
-        crate::agent_commands::send_from_client(None,state,manager,id.into(),"Reply with exactly hello, then stop.".into(),None).await.unwrap();
+        crate::agent_commands::send_from_client(None,state,manager,id.into(),"Reply with exactly hello, then stop.".into(),None,None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(120),async {
             loop {let session=manager.get(id).unwrap();if session.status!="running"{break session;}tokio::time::sleep(Duration::from_millis(20)).await;}
         }).await.unwrap()

@@ -545,6 +545,54 @@ async fn oversized_input_is_summarized_before_the_task_continues() {
 }
 
 #[tokio::test]
+async fn a_restored_turn_reaches_the_model_after_compaction_ran_without_it() {
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(request): Json<Value>| async move {
+            if is_summary(&request) {
+                summary_response("Continue EDITED_TASK.", "stop")
+            } else {
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }),
+    );
+    let server = serve(router, 9000).await;
+    let data = Temp::new();
+    let manager = Arc::new(AgentManager::new(&data.0).unwrap());
+    let id = start(&manager, "FIRST_TASK").id;
+    let replaced = AgentMessage::start_turn("OLD_TASK".into());
+    let replaced_id = replaced.id.clone();
+    manager
+        .update(&id, |session| {
+            session.messages.push(AgentMessage::text("assistant", "FIRST_ANSWER".into()));
+            session.messages.push(replaced);
+            session.messages.push(AgentMessage::text("assistant", "OLD_ANSWER".into()));
+            session.status = "idle".into();
+        })
+        .unwrap();
+    manager
+        .send_with_attachments(None, id.clone(), "EDITED_TASK".into(), target(&server), vec![], Some(replaced_id))
+        .unwrap();
+    let saved = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let session = manager.get(&id).unwrap();
+            if session.status != "running" {
+                break session;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(saved.status, "error");
+    assert!(saved.messages.iter().any(|message| message.compaction_status.as_deref() == Some("completed")));
+    let sent = json!(manager.request_messages(&saved)).to_string();
+    for text in ["OLD_TASK", "OLD_ANSWER", "FIRST_TASK", "FIRST_ANSWER", "EDITED_TASK"] {
+        assert!(sent.contains(text), "{text} is on screen, so the model must get it");
+    }
+}
+
+#[tokio::test]
 async fn http_and_stream_context_overflow_recovery_is_bounded() {
     for stream_error in [false, true] {
         let captured = Arc::new(Mutex::new(Vec::<Value>::new()));

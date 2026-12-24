@@ -15,7 +15,7 @@ const MAX_TEXT_BYTES: u64 = 96 * 1024;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttachmentUpload {
     file_name: String,
-    data_base64: String,
+    pub(crate) data_base64: String,
 }
 
 pub(crate) struct RequestAttachments<'a> {

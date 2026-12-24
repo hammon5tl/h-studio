@@ -4,6 +4,7 @@ export interface MessageArtifactReference {id: string; fileName?: string; alt?: 
 const ownArtifact = /^hstudio-artifact:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 /** Move only actual Markdown artifact nodes, preserving literal/code examples. */
 export function messageArtifacts(text: string) {
+  if (!/hstudio-artifact:/i.test(text)) return {content: text.trim(), artifacts: []};
   const artifacts = new Map<string, MessageArtifactReference>();
   const removals: [number, number][] = [];
   const definitions = new Map<string, string>();

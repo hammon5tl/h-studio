@@ -294,6 +294,42 @@ describe("in-flow context compaction", () => {
 });
 
 
+describe("replacing the latest turn", () => {
+  const render = (chat: AgentSession, onReplace?: () => void) => renderToStaticMarkup(
+    createElement(ChatTranscript, {session: chat, workingLabel: "Working", onCopy: () => {}, onReplace}));
+  it("is offered once, after the latest turn has finished, next to its generation speed", () => {
+    const chat = session("idle");
+    chat.messages.push({id: "u2", role: "user", content: "And now?"}, {id: "f2", role: "assistant", content: "Done", tokensPerSecond: 42});
+    const count = (label: string) => renderToStaticMarkup(createElement(ChatTranscript,
+      {session: {...chat}, workingLabel: "Working", onCopy: () => {}, onReplace: () => {}})).split(label).length - 1;
+    expect(count('aria-label="Edit your message"')).toBe(1);
+    expect(count('aria-label="Regenerate response"')).toBe(1);
+    expect(count("42 tok/s")).toBe(1);
+    chat.status = "running";
+    expect(count('aria-label="Regenerate response"')).toBe(0);
+  });
+  it("can retry a failed or stopped turn, but never interrupts one that is working", () => {
+    for (const [status, offered] of [["error", true], ["cancelled", true], ["interrupted", true],
+      ["running", false], ["approval", false], ["awaiting_approval", false]] as const) {
+      const html = render(session(status), () => {});
+      expect(html.includes('aria-label="Edit your message"'), status).toBe(offered);
+      expect(html.includes('aria-label="Regenerate response"'), status).toBe(offered);
+    }
+  });
+  it("belongs to the latest message, even when that one has only files", () => {
+    const chat = session("idle");
+    chat.messages.push({id: "u2", role: "user", content: "", attachments: [
+      {id: "8eea3f50-0fe6-4071-b843-5fc5e868d366", fileName: "notes.txt", mimeType: "text/plain", sizeBytes: 5}]},
+      {id: "f2", role: "assistant", content: "Read it"});
+    const html = render(chat, () => {});
+    expect(html.indexOf('aria-label="Regenerate response"')).toBeGreaterThan(html.indexOf("Final answer"));
+    expect(html.indexOf('aria-label="Regenerate response"')).toBeLessThan(html.indexOf("Read it"));
+  });
+  it("shows neither the actions nor a speed that the chat cannot offer", () => {
+    const html = render(session("idle"));
+    for (const missing of ["Edit your message", "Regenerate response", "tok/s"]) expect(html).not.toContain(missing);
+  });
+});
 describe("chat failures in the transcript", () => {
   const render = (chat: AgentSession, failure?: string) => renderToStaticMarkup(
     createElement(ChatTranscript, {session: chat, failure, workingLabel: "Working", onCopy: () => {}}));

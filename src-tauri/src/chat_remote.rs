@@ -1498,6 +1498,7 @@ async fn dispatch_inner(owner: &Arc<ChatRemote>, command: &str, args: Value, des
                 field(&args, "id")?,
                 field(&args, "text")?,
                 optional(&args, "attachments")?,
+                optional(&args, "replace")?,
             )
             .await?,
         ),
@@ -1691,6 +1692,28 @@ mod tests {
         assert!(dispatch_control(&owner,"agent_command",json!({"command":"agent_read_artifact","args":{"id":preview_id}})).await.is_ok());
         assert_eq!(dispatch_control(&owner,"agent_command",json!({"command":"agent_reference_path","args":{"sessionId":chat.id,"path":source.to_string_lossy()}})).await.unwrap(),json!(source.canonicalize().unwrap()));
         assert_eq!(manager.get(&chat.id).unwrap().config.permission_mode,agent::AgentPermissionMode::FullAccess);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[tokio::test]
+    async fn paired_devices_name_the_turn_to_replace_and_never_an_image_prompt() {
+        let directory = temporary();
+        let core = CoreState::new(directory.join("data"), directory.join("resources")).unwrap();
+        core.settings.lock().unwrap().image_profiles.push(settings::ImageProfile {
+            id: "painter".into(), is_default: false, api_alias: "painter".into(), name: "Painter".into(),
+            image_model_id: "a".repeat(64), enabled: true, image_size: None,
+        });
+        let manager = Arc::new(AgentManager::new(&core.data_dir).unwrap());
+        let owner = ChatRemote::new_headless(core, manager.clone()).unwrap();
+        let chat = manager.create(String::new(), "image-profile:painter".into()).unwrap();
+        for (replace, refusal) in [
+            (json!(7), "Invalid replace"),
+            (json!("prompt"), "Image prompts cannot be replaced"),
+            (Value::Null, "Start the provider"), // An ordinary prompt gets past both.
+        ] {
+            let error = dispatch_command(&owner, "agent_send", json!({"id": chat.id, "text": "Again", "replace": replace}), false).await.unwrap_err();
+            assert!(error.starts_with(refusal), "{error}");
+        }
+        assert!(manager.get(&chat.id).unwrap().messages.is_empty());
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]

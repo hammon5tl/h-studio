@@ -24,6 +24,7 @@ import type {
   AgentEstimate,
   AgentEvent,
   ActiveWork,
+  AgentMessage,
   AgentSession,
   AgentProject,
 } from "./lib/agent";
@@ -244,6 +245,10 @@ export function Harness({
   const drafts = useRef(SESSION_DRAFTS);
   const draftSession = useRef<string | null>(null);
   const textRef = useRef(text);
+  // The next send replaces this message. The interrupted draft waits in `drafts`,
+  // and its files under the chat's own key, until the edit ends. `draftSession` is
+  // null meanwhile, so leaving the chat or the page never saves the edit over it.
+  const [editing, setEditing] = useState<string | null>(null);
   textRef.current = text;
   const [activeWork, setActiveWork] = useState<ActiveWork | null>(null);
   const [workingLabel, setWorkingLabel] = useState("Working");
@@ -264,7 +269,7 @@ export function Harness({
   const [pickingAttachments, setPickingAttachments] = useState(false);
   const messageInput = useRef<HTMLTextAreaElement>(null);
   const [, updateAttachmentDraft] = useState(0);
-  const attachmentKey = selected || NEW_CHAT_KEY;
+  const attachmentKey = (selected || NEW_CHAT_KEY) + (editing ? ":edit" : "");
   const attachments = SESSION_ATTACHMENTS.get(attachmentKey) || [];
   const saveAttachments = (key: string, files: File[]) => {
     if (files.length) SESSION_ATTACHMENTS.set(key, files);
@@ -550,6 +555,7 @@ export function Harness({
       drafts.current.set(draftSession.current, textRef.current);
     draftSession.current = selected || NEW_CHAT_KEY;
     setText(drafts.current.get(selected || NEW_CHAT_KEY) || "");
+    setEditing(null);
     ++refreshEpoch.current;
     setSession(current => current?.id === selected ? current : null);
     setSendError(null);
@@ -1015,15 +1021,23 @@ export function Harness({
       await refreshSession(id);
     });
   };
-  const send = () => {
-    if (!session || !loaded || !hasMessage || isWorking || busy || !canInfer) return;
-    const submitted = text;
+  /** Put the chat's own draft back in the composer. */
+  const stopEditing = () => {
+    if (editing) saveAttachments(attachmentKey, []);
+    draftSession.current = selectedRef.current || NEW_CHAT_KEY;
+    textRef.current = drafts.current.get(draftSession.current) || "";
+    setText(textRef.current);
+    setEditing(null);
+  };
+  const send = (regenerate?: AgentMessage) => {
+    if (!session || !loaded || !(regenerate || hasMessage) || isWorking || busy || !canInfer) return;
+    const submitted = regenerate ? regenerate.content : text;
     setTranscriptFollowing(true);
     setSendError(null);
     void operation(async () => {
       let target: AgentSession = session;
       try {
-        const uploads = await Promise.all(attachments.map(attachmentUpload));
+        const uploads = regenerate ? [] : await Promise.all(attachments.map(attachmentUpload));
         if (!selected) {
           target = await api.agentCreate(session.projectDirectory, session.profileAlias, session.externalModelId || null, session.profileId || null);
           drafts.current.set(target.id, submitted);
@@ -1042,14 +1056,15 @@ export function Harness({
             session.projectDirectory, session.externalModelId || null, session.profileId || null);
           if (selectedRef.current === target.id) setSession(target);
         }
-        await api.agentSend(target.id, submitted, uploads.length ? uploads : undefined);
-        saveAttachments(target.id, []);
+        await api.agentSend(target.id, submitted, uploads.length ? uploads : undefined, regenerate?.id || editing || undefined);
         if (!selected && draftTemplate.current) setPendingChat(draftTemplate.current);
-        drafts.current.set(target.id, "");
-        drafts.current.delete(NEW_CHAT_KEY);
+        if (!regenerate) {
+          saveAttachments(editing ? attachmentKey : target.id, []);
+          if (!editing) drafts.current.set(target.id, "");
+          drafts.current.delete(NEW_CHAT_KEY);
+        }
         if (selectedRef.current === target.id) {
-          textRef.current = "";
-          setText("");
+          if (!regenerate) stopEditing();
           setApproval(null);
           setWorkingLabel("Working");
         }
@@ -1061,6 +1076,19 @@ export function Harness({
       }
     });
   };
+  const replaceTurn = useRef<(message: AgentMessage, edit: boolean) => void>(() => {});
+  replaceTurn.current = (message, edit) => {
+    if (!edit) { send(message); return; }
+    if (!selected) return;
+    drafts.current.set(selected, text);
+    draftSession.current = null;
+    saveAttachments(`${selected}:edit`, []);
+    setEditing(message.id);
+    setText(message.content);
+    messageInput.current?.focus({preventScroll: true});
+  };
+  // Typing re-renders this page; a stable callback spares the latest turn.
+  const onReplace = useCallback((message: AgentMessage, edit: boolean) => replaceTurn.current(message, edit), []);
   const assignProject = (item: AgentSession, projectId: string | null) => {
     if (busy || agentIsWorking(item.status)) return;
     void operation(async () => {
@@ -1282,6 +1310,7 @@ export function Harness({
                           activeWork={activeWork}
                           failure={sendError}
                           onCopy={copyMessage}
+                          onReplace={native && canInfer && !usesImageModel && !editing ? onReplace : undefined}
                           scrollElementRef={transcript}
                           scrollControlRef={transcriptScroll}
                           scrollIntent={transcriptIntent.current}
@@ -1363,6 +1392,10 @@ export function Harness({
                               busy={runnerBusy} operation={runnerOperation} onRefresh={onRefreshRunner}
                               settings={remote ? undefined : settings} library={library} onNotify={onNotify}/>
                           </div>
+                        </div>}
+                        {editing && <div className="agent-composer-editing" role="status">
+                          <Icon name="edit" /><span>Editing your last message. Sending it replaces the answer.</span>
+                          <Button small icon="close" ariaLabel="Stop editing" title="Stop editing" onClick={() => { stopEditing(); messageInput.current?.focus({preventScroll: true}); }} />
                         </div>}
                         {attachments.length > 0 && <div className="agent-attachment-draft">
                           {attachments.map((file, index) => <ChatArtifact key={`${index}:${file.name}`} file={file} disabled={busy || isWorking}
@@ -1582,7 +1615,7 @@ export function Harness({
                                   : "Enter a message."
                               }
                               busy={busy}
-                              onClick={send}
+                              onClick={() => send()}
                             />
                           )}
                         </div>

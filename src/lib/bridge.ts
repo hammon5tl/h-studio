@@ -116,7 +116,8 @@ export const api = {
   agentEstimate: (id: string | null, draft?: AgentSession) => call<AgentEstimate>("agent_estimate", {id, draft}),
   agentSkills: (id: string | null, draft?: AgentSession) => call<AgentSkill[]>("agent_skills", {id, draft}),
   agentPendingApproval: (id: string) => call<AgentApproval | null>("agent_pending_approval", {id}),
-  agentSend: (id: string, text: string, attachments?: ChatAttachmentUpload[]) => call<string>("agent_send", {id, text, attachments}),
+  /** `replace` is the id of the latest user message, whose turn makes way for this one. */
+  agentSend: (id: string, text: string, attachments?: ChatAttachmentUpload[], replace?: string) => call<string>("agent_send", {id, text, attachments, replace}),
   agentCancel: (id: string) => call<void>("agent_cancel", {id}),
   agentApprove: (id: string, approvalId: string, allow: boolean) => call<void>("agent_approve", {id, approvalId, allow}),
   chooseAgentDirectory: () => call<string | null>("choose_agent_directory"),

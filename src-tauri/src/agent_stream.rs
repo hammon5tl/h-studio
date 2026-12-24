@@ -17,6 +17,7 @@ pub(super) struct ResponseAccumulator {
     pub completion_reported: bool,
     completion_snapshot_bytes: usize,
     generation_progress: Option<(u64, usize)>,
+    pub tokens_per_second: Option<f64>,
     pub finished: bool,
     pub finish_reason: Option<String>,
 }
@@ -71,6 +72,14 @@ impl ResponseAccumulator {
         }
     }
     fn usage(&mut self, data: &Value) {
+        // Engine timings are cumulative too. One token has no measurable pace.
+        let timings = &data["timings"];
+        if let (Some(2..), Some(pace)) = (
+            timings["predicted_n"].as_u64(),
+            timings["predicted_per_second"].as_f64(),
+        ) {
+            self.tokens_per_second = Some(pace);
+        }
         let Some(usage) = data.get("usage").filter(|v| v.is_object()) else {
             return;
         };
@@ -688,6 +697,26 @@ mod tests {
         response.observe_generation_progress(&json!({"timings":{"predicted_n":7}}));
         assert_eq!(response.current_generated_tokens(), (7, false));
         assert!(!response.usage_reported());
+    }
+    #[test]
+    fn the_latest_measured_generation_speed_is_kept() {
+        let mut response = ResponseAccumulator::default();
+        for (timings, expected) in [
+            (
+                json!({"predicted_n":1,"predicted_per_second":1_000_000.0}),
+                None,
+            ),
+            (
+                json!({"predicted_n":40,"predicted_per_second":41.5}),
+                Some(41.5),
+            ),
+            (Value::Null, Some(41.5)),
+        ] {
+            response
+                .consume(&json!({"choices":[{"delta":{"content":"a"}}],"timings":timings}))
+                .unwrap();
+            assert_eq!(response.tokens_per_second, expected);
+        }
     }
     #[test]
     fn final_reported_usage_takes_precedence_over_native_generation_progress() {

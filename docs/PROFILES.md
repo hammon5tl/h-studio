@@ -218,7 +218,8 @@ with any known domain.
 Unknown capabilities stay unknown. The same verified list guides the profile
 fallback and hChat selectors.
 
-Model scans reread header metadata and refresh the provider's public/private
+Model scans reread the header of every file whose size or modification time
+changed, and refresh the provider's public/private
 catalogues when derived values change, even if the saved configurations do not.
 This updates reasoning, defaults and declared model limits without loading or
 reloading weights, rewriting user settings or interrupting active responses.

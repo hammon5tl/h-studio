@@ -1040,3 +1040,34 @@ The unload/reload tests use deterministic services and native process fixtures;
 this validation does not claim a new benchmark of physical GPU generation on the
 Qwen Image model on Linux. The image engine and its
 hardware placement are reused rather than changed by this feature.
+
+## Long chats, edited and regenerated turns — 2026-12-24
+
+Measured on one Windows 11 PC, in headless Chrome, before and after the change:
+
+| Case | Before | After |
+| --- | --- | --- |
+| Refresh of a streamed 32 KB mixed answer, mean | 50.2 ms | 6.8 ms |
+| The same refresh at 32 KB | 80.3 ms | 4.9 ms |
+| Refresh of one streamed 16 KB code block, mean | 38.2 ms | 26.5 ms |
+| Refresh of an answer after 20 turns, mean | 27.5 ms | 8.7 ms |
+| Render a chat with 20 answers, median | 184.9 ms | 101.3 ms |
+| Read the headers of 8 local GGUF models again | 133 ms | 0.6 ms |
+
+The shared chat, served by the native backend, streamed one 32 KB answer from a
+scripted engine twice per version. Main-thread tasks over 50 ms fell from 102
+and 64 to 7 and 8, and their total from 7.7 and 4.7 s to 0.5 and 0.6 s.
+
+- The same browser setup covered editing, stopping an edit, regenerating, an
+  unreachable model, refused requests, kept drafts and files, and a phone layout.
+  The composer's drafts were checked only there: unit tests here have no DOM.
+- Twelve unit tests cover replacing a turn. Each one fails when the code it
+  checks is broken on purpose.
+- Native Windows tests pass (736, 33 ignored). 552 of 564 frontend tests pass;
+  the other 12 expect English number formats and also fail without this change
+  on an Italian system. The same five script tests fail with and without it.
+- TypeScript and both production builds pass. Clippy reports no warning on a
+  changed line.
+
+Inference speed itself is unchanged. No real model generated these answers, and
+the desktop window, macOS and Linux were not exercised.

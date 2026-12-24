@@ -7,11 +7,12 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{BufReader, Read},
-    path::Path,
-    sync::OnceLock,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime},
 };
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
     #[serde(skip)]
@@ -1031,8 +1032,44 @@ pub fn read(path: &Path) -> Result<Metadata, String> {
     read_metadata(path, false)
 }
 
+/// Scans, sends and estimates keep asking for the same headers, and hashing a
+/// large vocabulary takes tens of milliseconds. Reuse a parsed header until the
+/// size or modification time of its file changes.
 pub(crate) fn read_metadata(path: &Path, retain_dimensions: bool) -> Result<Metadata, String> {
-    read_metadata_as(path, None, retain_dimensions)
+    // ponytail: a deleted file keeps its entry (about 15 KB) until exit; drop
+    // missing paths after a scan if libraries ever churn enough to matter.
+    type Parsed = HashMap<(PathBuf, bool), ((u64, SystemTime), Metadata)>;
+    static PARSED: OnceLock<Mutex<Parsed>> = OnceLock::new();
+    let parsed = PARSED.get_or_init(Default::default);
+    let key = (path.to_path_buf(), retain_dimensions);
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    // A file written moments ago can change again within the same timestamp.
+    let version = file
+        .metadata()
+        .ok()
+        .and_then(|file| Some((file.len(), file.modified().ok()?)))
+        .filter(|(_, modified)| {
+            modified
+                .elapsed()
+                .is_ok_and(|age| age > Duration::from_secs(2))
+        });
+    if let Some((saved, header)) = parsed
+        .lock()
+        .map_err(|_| "Model headers unavailable")?
+        .get(&key)
+    {
+        if version == Some(*saved) {
+            return Ok(header.clone());
+        }
+    }
+    let header = read_metadata_file(file, path, false, retain_dimensions)?;
+    if let Some(version) = version {
+        parsed
+            .lock()
+            .map_err(|_| "Model headers unavailable")?
+            .insert(key, (version, header.clone()));
+    }
+    Ok(header)
 }
 
 pub(crate) fn read_metadata_as(
@@ -2403,6 +2440,30 @@ mod tests {
         assert!(metadata.memory_metadata.has_per_layer_attention);
         assert!(metadata.memory_metadata.has_recurrent_state);
         assert_eq!(metadata.model_defaults.temperature, None);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn a_parsed_header_is_reused_until_its_file_changes() {
+        let path = fixture(vec![("general.architecture", 8, text("llama"))]);
+        let architecture = |age| {
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(age);
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            read(&path).unwrap().architecture.unwrap()
+        };
+        assert_eq!(architecture(1_000), "llama");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, [&bytes[..bytes.len() - 5], b"gemma"].concat()).unwrap();
+        assert_eq!(
+            architecture(1_000),
+            "llama",
+            "an unchanged size and time must not be parsed again"
+        );
+        assert_eq!(architecture(1_001), "gemma");
         std::fs::remove_file(path).unwrap();
     }
     #[test]

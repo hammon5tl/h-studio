@@ -1,4 +1,4 @@
-import { createElement } from "react";
+import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { ChatMarkdown } from "./ChatMarkdown";
@@ -95,6 +95,24 @@ describe("syntax colors", () => {
 });
 
 describe("streamed Markdown rendering", () => {
+  it("resolves links and footnotes when a reply completes, also from inside quotes and lists", () => {
+    // Static rendering cannot change props, so run the component behind memo twice with the same state.
+    const { type: chatMarkdown } = ChatMarkdown as unknown as { type: typeof ChatMarkdown };
+    const Completed = ({ text }: { text: string }) => {
+      const [streaming, setStreaming] = useState(true);
+      if (streaming) setStreaming(false);
+      return chatMarkdown({ text, streaming, onCopy: () => {} });
+    };
+    for (const text of [
+      "See [docs].\n\n[docs]: https://example.com",
+      "See [docs].\n\n> [docs]: https://example.com",
+      "See [docs].\n\n- [docs]: https://example.com",
+      "See [docs].\n\n> 12) [docs]: https://example.com",
+      "See [two words].\n\n> [two\n> words]: https://example.com",
+      "See this[^1].\n\n> [^1]: A note",
+    ]) expect(renderToStaticMarkup(createElement(Completed, { text })), text).not.toContain("[");
+  });
+
   it("preserves literal text and safe syntax rendering inside fade leaves", () => {
     const html = renderToStaticMarkup(createElement(ChatMarkdown, {
       text: "A **bold** answer.\n\n```ts\nconst count = 42;\n```\n\n<script>unsafe()</script>",

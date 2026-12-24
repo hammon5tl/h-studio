@@ -16,6 +16,7 @@ import { ChatPathReference } from "./ChatPathReference";
 import { useChatReferences } from "./ChatReferences";
 import { parseChatReference } from "./lib/chatReferences";
 import { hostPathHref, markdownPath, pathFromHref } from "./lib/chatMentionLinks";
+import { markdownBlocks } from "./lib/markdownBlocks";
 import { Icon, type IconName } from "./icons";
 import { Button } from "./ui";
 import { StreamingContext, StreamingSpan, rehypeStreamingText } from "./StreamingText";
@@ -50,6 +51,27 @@ function ChatMarkdownLink({children, href}: {children?: ReactNode; href?: string
   const safe = href && safeExternalUrl(href);
   return safe ? <a className="chat-inline-reference" href={safe} target="_blank" rel="noopener noreferrer"><Icon name="globe"/><span>{children}</span></a> : <span>{children}</span>;
 }
+
+function transformUrl(value: string) {
+  if (artifactId(value) || parseChatReference(value) || pathFromHref(value)) return value;
+  const path = markdownPath(value);
+  return path ? hostPathHref(path) : safeExternalUrl(value) || "";
+}
+
+const remarkPlugins = [remarkGfm];
+// react-markdown sets its plugins up again on every render. Share one
+// highlighter, or each render registers and compiles every grammar again.
+const highlight = rehypeHighlight({ detect: false });
+const settledPlugins = [() => highlight];
+const streamedPlugins = [() => highlight, rehypeStreamingText];
+
+const MarkdownBlock = memo(function MarkdownBlock({ text, streamed, components }: { text: string; streamed: boolean; components: Components }) {
+  return <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={streamed ? streamedPlugins : settledPlugins}
+    urlTransform={transformUrl} components={components}>{text}</ReactMarkdown>;
+});
+// Link definitions and footnotes, which apply to the whole message even from
+// inside a quote or a list.
+const REFERENCES = /^[ \t>*+\-\d.)]*\[[^[\]]+\]:/m;
 
 /** CommonMark/GFM rendered as React nodes; model HTML never becomes DOM. */
 export const ChatMarkdown = memo(function ChatMarkdown({
@@ -120,23 +142,17 @@ export const ChatMarkdown = memo(function ChatMarkdown({
       );
     },
   }), []);
+  // Only the last block of a streamed message can still change. References
+  // stay literal while streaming and resolve once the message is complete.
+  const whole = !hasStreamed.current || (!streaming && REFERENCES.test(text));
+  const blocks = useRef<string[]>([]);
+  blocks.current = whole ? [text] : markdownBlocks(text, blocks.current);
+  const animateNewNodes = mounted.current || animateInitial;
+  const context = useMemo(() => ({ live: streaming, animateNewNodes }), [streaming, animateNewNodes]);
   return (
-    <StreamingContext.Provider value={{live: streaming, animateNewNodes: mounted.current || animateInitial}}>
+    <StreamingContext.Provider value={context}>
       <div className="agent-markdown chat-markdown">
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          rehypePlugins={hasStreamed.current
-            ? [[rehypeHighlight, { detect: false }], rehypeStreamingText]
-            : [[rehypeHighlight, { detect: false }]]}
-          urlTransform={(value) => {
-            if (artifactId(value) || parseChatReference(value) || pathFromHref(value)) return value;
-            const path = markdownPath(value);
-            return path ? hostPathHref(path) : safeExternalUrl(value) || "";
-          }}
-          components={components}
-        >
-          {text}
-        </ReactMarkdown>
+        {blocks.current.map((block, index) => <MarkdownBlock key={index} text={block} streamed={hasStreamed.current} components={components} />)}
       </div>
     </StreamingContext.Provider>
   );

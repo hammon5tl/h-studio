@@ -175,6 +175,8 @@ pub struct AgentMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation_finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_load_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_load_progress: Option<u32>,
@@ -209,6 +211,7 @@ impl AgentMessage {
             compaction_status: None,
             compaction_trigger: None,
             generation_finish_reason: None,
+            tokens_per_second: None,
             model_load_status: None,
             model_load_progress: None,
             model_load_stage: None,
@@ -370,6 +373,9 @@ pub struct AgentSession {
     pub context_start: usize,
     #[serde(default)]
     pub context_summary: String,
+    /// The turn being edited or regenerated, kept until the model answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced_turn: Vec<AgentMessage>,
     #[serde(default)]
     pub project_revision: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -415,9 +421,24 @@ impl AgentSession {
             messages: Vec::new(), status: self.status.clone(),
             created_at: self.created_at.clone(), updated_at: self.updated_at.clone(),
             usage: self.usage.clone(), last_error: self.last_error.clone(), send_error: self.send_error.clone(),
-            context_start: self.context_start, context_summary: String::new(), project_revision: self.project_revision,
+            context_start: self.context_start, context_summary: String::new(), replaced_turn: vec![], project_revision: self.project_revision,
             tool_icons: BTreeMap::new(),
             image_generation: None,
+        }
+    }
+    /// Put a replaced turn back above a new one that ended without an answer.
+    fn settle_replaced_turn(&mut self, failed: bool) {
+        let replaced = std::mem::take(&mut self.replaced_turn);
+        let turn = self.messages.iter().rposition(|m| m.role == "user").unwrap_or_default();
+        if failed && !replaced.is_empty() && !self.messages[turn..].iter().any(|m| m.role == "assistant"
+            && !(m.content.is_empty() && m.reasoning.is_empty() && m.tool_calls.is_empty())) {
+            // The new turn measured, and maybe summarized, the chat without this one.
+            self.usage.context_usage_current = false;
+            if self.context_start > turn {
+                self.context_start = 0;
+                self.context_summary.clear();
+            }
+            self.messages.splice(turn..turn, replaced);
         }
     }
     pub fn draft() -> Self {
@@ -442,6 +463,7 @@ impl AgentSession {
             send_error: None,
             context_start: 0,
             context_summary: String::new(),
+            replaced_turn: vec![],
             project_revision: 0,
             tool_icons: BTreeMap::new(),
             image_generation: None,
@@ -845,6 +867,7 @@ impl AgentManager {
                 if let Some(user) = session.messages.iter_mut().rev().find(|m| m.role == "user") {
                     user.turn_error = session.last_error.clone();
                 }
+                session.settle_replaced_turn(true);
             }
             // A crash can leave a tool call without its matching result. Do not
             // replay the operation: explicitly mark its outcome as unknown.
@@ -1553,12 +1576,12 @@ impl AgentManager {
     pub(crate) fn send(
         self: &Arc<Self>, app: Option<AppHandle>, id: String, text: String, target: AgentTarget,
     ) -> Result<String, String> {
-        self.send_with_attachments(app, id, text, target, Vec::new())
+        self.send_with_attachments(app, id, text, target, Vec::new(), None)
     }
 
     pub(crate) fn send_with_attachments(
         self: &Arc<Self>, app: Option<AppHandle>, id: String, text: String, target: AgentTarget,
-        uploads: Vec<crate::agent_attachments::AttachmentUpload>,
+        uploads: Vec<crate::agent_attachments::AttachmentUpload>, replace: Option<String>,
     ) -> Result<String, String> {
         if target.is_internal() {
             validate_local_endpoint(&target.endpoint)?;
@@ -1568,7 +1591,7 @@ impl AgentManager {
         if target.context_tokens != 0 && target.context_tokens < 1024 {
             return Err("This model's context is too small for hChat (minimum 1024 tokens).".into());
         }
-        self.send_turn(app, id, text, TurnTarget::Chat(target), uploads)
+        self.send_turn(app, id, text, TurnTarget::Chat(target), uploads, replace)
     }
 
     pub(crate) fn send_image(
@@ -1586,18 +1609,20 @@ impl AgentManager {
         if !uploads.is_empty() && (!model.supports_edit || uploads.len() > 1) {
             return Err(if model.supports_edit { "Attach one image to edit." } else { "This model uses text prompts. Choose an image editing model to attach a photo." }.into());
         }
-        self.send_turn(app, id, text, TurnTarget::Image { core, selection, profile_alias, model, size }, uploads)
+        self.send_turn(app, id, text, TurnTarget::Image { core, selection, profile_alias, model, size }, uploads, None)
     }
 
+    /// `replace` names the latest user message. Its turn makes way for the new
+    /// one, and returns above it when that one ends before the model answers.
     fn send_turn(
         self: &Arc<Self>, app: Option<AppHandle>, id: String, text: String, target: TurnTarget,
-        uploads: Vec<crate::agent_attachments::AttachmentUpload>,
+        uploads: Vec<crate::agent_attachments::AttachmentUpload>, replace: Option<String>,
     ) -> Result<String, String> {
         if app.is_some() && (self.handoff_pending() || self.service_owned.load(Ordering::Acquire)) {
             return Err("Provider ownership is changing. Try sending again when setup finishes.".into(),
             );
         }
-        if (text.trim().is_empty() && uploads.is_empty()) || text.len() > 128 * 1024 {
+        if text.len() > 128 * 1024 {
             return Err("Enter a message smaller than 128 KiB".into());
         }
         let mut runs = self.active.lock().map_err(|_| "Agent state unavailable")?;
@@ -1608,6 +1633,24 @@ impl AgentManager {
             return Err("hStudio is preparing to quit".into());
         }
         let session = self.get(&id)?;
+        let replaced = match &replace {
+            Some(message) => Some(session.messages.iter().rposition(|m| m.role == "user")
+                .filter(|index| session.messages[*index].id == *message)
+                .ok_or("Only the latest message can be edited or sent again.")?),
+            None => None,
+        };
+        let kept = replaced.map(|index| session.messages[index].attachments.clone()).unwrap_or_default();
+        if text.trim().is_empty() && uploads.is_empty() && kept.is_empty() {
+            return Err("Enter a message smaller than 128 KiB".into());
+        }
+        if kept.len() + uploads.len() > crate::agent_attachments::MAX_ATTACHMENTS {
+            return Err("Attach up to six files per message.".into());
+        }
+        let bytes = kept.iter().map(|file| file.size_bytes).sum::<u64>()
+            + uploads.iter().map(|file| file.data_base64.len() as u64 / 4 * 3).sum::<u64>();
+        if !kept.is_empty() && bytes > crate::agent_attachments::MAX_UPLOAD_BYTES as u64 {
+            return Err("Attachments can total up to 10 MiB per message.".into());
+        }
         let selected = match &target {
             TurnTarget::Chat(target) => target.external_model_id == session.external_model_id
                 && (!target.is_internal() || match target.profile_id.as_ref() {
@@ -1641,8 +1684,16 @@ impl AgentManager {
             attachments.first().map(|file| file.file_name.as_str()).unwrap_or("New session")
         } else { text.trim() }.chars().take(64).collect();
         let mut message = AgentMessage::start_turn(text);
-        message.attachments = attachments.clone();
+        message.attachments = [kept, attachments.clone()].concat();
         if let Err(error) = self.update(&id, |s| {
+            if let Some(index) = replaced {
+                s.replaced_turn = s.messages.split_off(index);
+                // This checkpoint also covers work from the replaced turn.
+                if s.context_start > index {
+                    s.context_start = 0;
+                    s.context_summary.clear();
+                }
+            }
             if s.messages.is_empty() && s.title == "New session" {
                 s.title = title;
             }
@@ -1707,6 +1758,7 @@ impl AgentManager {
                     user.finish_turn(started.elapsed(), &s.status);
                     user.turn_error = error.clone().filter(|_| !cancelled);
                 }
+                s.settle_replaced_turn(error.is_some());
             });
             if let Ok(mut images) = this.image_progress.lock() {
                 images.remove(&id);
@@ -2486,6 +2538,7 @@ impl AgentManager {
                     m.content = accumulator.content.clone();
                     m.reasoning = accumulator.reasoning.clone();
                     m.generation_finish_reason = accumulator.finish_reason.clone();
+                    m.tokens_per_second = accumulator.tokens_per_second;
                     m.tool_calls = if compact_output {
                         accumulator.tools.values().cloned().collect()
                     } else if completed {
@@ -6731,6 +6784,169 @@ for line in sys.stdin:
         assert_eq!(saved.usage.last_prompt_tokens, 70);
         server.abort();
     }
+    /// A chat with two finished turns, and the ids of its user messages.
+    fn two_turns(data: &Temp) -> (Arc<AgentManager>, String, [String; 2]) {
+        let manager = Arc::new(AgentManager::new(&data.0).unwrap());
+        let id = manager.create(String::new(), "test".into()).unwrap().id;
+        let messages = [("user", "First"), ("assistant", "One"), ("user", "Second"), ("assistant", "Two")]
+            .map(|(role, text)| AgentMessage::text(role, text.into())).to_vec();
+        let ids = [messages[0].id.clone(), messages[2].id.clone()];
+        manager.update(&id, |session| session.messages = messages).unwrap();
+        (manager, id, ids)
+    }
+    fn texts(messages: &[AgentMessage]) -> Vec<&str> {
+        messages.iter().map(|message| message.content.as_str()).collect()
+    }
+    #[test]
+    fn a_replaced_turn_returns_only_when_the_new_one_has_no_answer() {
+        let message = |role: &str, text: &str| AgentMessage::text(role, text.into());
+        let thought = AgentMessage { reasoning: "Thinking".into(), ..message("assistant", "") };
+        let mut call = message("assistant", "");
+        call.tool_calls.push(ToolCall { presentation: None, id: "c".into(), name: "shell".into(), arguments: "{}".into() });
+        for (case, failed, reply, returns) in [
+            ("finished", false, vec![message("assistant", "New")], false),
+            ("stopped before any reply", true, vec![], true),
+            ("failed with an empty reply", true, vec![message("assistant", "")], true),
+            ("stopped after some text", true, vec![message("assistant", "Ne")], false),
+            ("stopped while reasoning", true, vec![thought], false),
+            ("stopped after a tool call", true, vec![call], false),
+        ] {
+            let mut session = AgentSession::draft();
+            session.messages = vec![message("user", "First"), message("assistant", "One"), message("user", "Edited")];
+            session.messages.extend(reply);
+            session.replaced_turn = vec![message("user", "Second"), message("assistant", "Two")];
+            session.context_start = 2; // Everything before the new turn is summarized.
+            session.usage.context_usage_current = true;
+            session.settle_replaced_turn(failed);
+            assert_eq!(texts(&session.messages[..3]), ["First", "One", if returns { "Second" } else { "Edited" }], "{case}");
+            assert_eq!(session.messages.iter().any(|m| m.content == "Two"), returns, "{case}");
+            assert!(session.messages.iter().any(|m| m.content == "Edited"), "{case}");
+            assert_eq!(session.context_start, 2, "{case}");
+            assert_eq!(session.usage.context_usage_current, !returns, "{case}: the size was measured without the old turn");
+            assert!(session.replaced_turn.is_empty(), "{case}");
+            // An ordinary turn has nothing to put back, and keeps its checkpoint.
+            let settled = session.messages.len();
+            session.context_start = settled;
+            session.settle_replaced_turn(true);
+            assert_eq!((session.messages.len(), session.context_start), (settled, settled), "{case}");
+        }
+    }
+    #[test]
+    fn a_refused_replacement_leaves_the_chat_as_it_was() {
+        let data = Temp::new();
+        let (manager, id, [first, latest]) = two_turns(&data);
+        let file = crate::agent_images::store_artifact(&data.0, &id, "notes.txt", b"notes").unwrap();
+        let answer = manager.get(&id).unwrap().messages[3].id.clone();
+        let refused = |text: &str, files: usize, message: &str| manager.send_with_attachments(None, id.clone(), text.into(),
+            AgentTarget::internal("http://127.0.0.1:9".into(), "test".into(), 8192),
+            (0..files).map(|_| serde_json::from_value(json!({"fileName":"more.txt","dataBase64":"bW9yZQ=="})).unwrap()).collect(),
+            Some(message.into())).unwrap_err();
+        for message in [first.as_str(), &answer, "unknown", ""] {
+            assert!(refused("Again", 0, message).contains("latest message"), "{message}");
+        }
+        assert!(refused(" ", 0, &latest).contains("Enter a message"));
+        manager.update(&id, |session| session.messages[2].attachments = vec![file]).unwrap();
+        assert!(refused("Again", 6, &latest).contains("six files"), "the kept file counts too");
+        let (cancel, _running) = watch::channel(false);
+        manager.active.lock().unwrap().insert(id.clone(), ActiveRun { id: "run".into(), cancel, approval: None });
+        assert!(refused("Again", 0, &latest).contains("already working"));
+        let saved = manager.get(&id).unwrap();
+        assert_eq!(texts(&saved.messages), ["First", "One", "Second", "Two"]);
+        assert!(saved.replaced_turn.is_empty());
+    }
+    #[test]
+    fn chats_saved_by_older_versions_open_and_chat_lists_omit_the_replaced_turn() {
+        let mut session = AgentSession::draft();
+        let saved = serde_json::to_value(&session).unwrap();
+        assert!(saved.get("replacedTurn").is_none());
+        assert!(serde_json::from_value::<AgentSession>(saved).unwrap().replaced_turn.is_empty());
+        session.replaced_turn = vec![AgentMessage::text("user", "Second".into())];
+        assert!(session.summary().replaced_turn.is_empty());
+    }
+    #[tokio::test]
+    async fn a_new_answer_takes_the_place_of_the_replaced_turn() {
+        use axum::{routing::post, Json, Router};
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = requests.clone();
+        let router = Router::new().route("/v1/chat/completions", post(move |Json(request): Json<Value>| async move {
+            captured.lock().unwrap().push(request);
+            let event = json!({"choices":[{"delta":{"content":"Better"},"finish_reason":"stop"}]});
+            ([("content-type", "text/event-stream")], format!("data: {event}\n\ndata: [DONE]\n\n"))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let data = Temp::new();
+        let (manager, id, [_, latest]) = two_turns(&data);
+        let replace = async |text: &str, message: String| {
+            manager.send_with_attachments(None, id.clone(), text.into(),
+                AgentTarget::internal(endpoint.clone(), "test".into(), 8192), vec![], Some(message)).unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while manager.get(&id).unwrap().status == "running" { tokio::time::sleep(Duration::from_millis(20)).await; }
+            }).await.unwrap();
+            // Read it back from disk, as after a restart.
+            AgentManager::new(&data.0).unwrap().get(&id).unwrap()
+        };
+        let edited = replace("Edited", latest).await;
+        assert_eq!((edited.status.as_str(), texts(&edited.messages)), ("idle", vec!["First", "One", "Edited", "Better"]));
+        assert!(edited.replaced_turn.is_empty());
+        let request = requests.lock().unwrap().remove(0);
+        let sent = request["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap()).collect::<Vec<_>>();
+        assert!(sent.ends_with(&["First", "One", "Edited"]), "the model must not see the replaced turn: {sent:?}");
+        // A message with only files has no text to send again.
+        let file = crate::agent_images::store_artifact(&data.0, &id, "notes.txt", b"notes").unwrap();
+        manager.update(&id, |session| {
+            session.messages[2].content.clear();
+            session.messages[2].attachments = vec![file];
+        }).unwrap();
+        let again = replace("", edited.messages[2].id.clone()).await;
+        assert_eq!(texts(&again.messages), ["First", "One", "", "Better"]);
+        assert_eq!(again.messages[2].attachments[0].file_name, "notes.txt");
+        assert_ne!(again.messages[3].id, edited.messages[3].id);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn only_the_latest_turn_can_be_replaced_and_its_files_stay_attached() {
+        let data = Temp::new();
+        let (manager, id, ids) = two_turns(&data);
+        let file = crate::agent_images::store_artifact(&data.0, &id, "notes.txt", b"notes").unwrap();
+        manager.update(&id, |session| {
+            session.messages[2].attachments = vec![file];
+            session.context_start = 3;
+            session.context_summary = "Work from the latest turn".into();
+        }).unwrap();
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); // Never answers.
+        let endpoint = format!("http://{}", silent.local_addr().unwrap());
+        let replace = |message: &str| manager.send_with_attachments(None, id.clone(), "Again".into(),
+            AgentTarget::internal(endpoint.clone(), "test".into(), 8192), vec![], Some(message.into()));
+        let texts = || manager.get(&id).unwrap().messages.into_iter().map(|m| m.content).collect::<Vec<_>>();
+        assert!(replace(&ids[0]).is_err());
+        assert_eq!(texts(), ["First", "One", "Second", "Two"], "a refused send must keep the answer");
+        replace(&ids[1]).unwrap();
+        let saved = manager.get(&id).unwrap();
+        assert_eq!(texts(), ["First", "One", "Again"]);
+        assert_eq!(saved.messages[2].attachments[0].file_name, "notes.txt");
+        assert_eq!((saved.context_start, saved.context_summary.as_str()), (0, ""));
+        let after_a_crash = AgentManager::new(&data.0).unwrap().get(&id).unwrap();
+        assert_eq!(after_a_crash.messages.len(), 5, "closing the app must not lose the answer");
+        // Compacting during the new turn summarizes the chat without the old one.
+        manager.update(&id, |session| {
+            session.context_start = 3;
+            session.context_summary = "Nothing about the old turn".into();
+        }).unwrap();
+        manager.cancel(&id).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while manager.get(&id).unwrap().status == "running" { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.unwrap();
+        assert_eq!(texts(), ["First", "One", "Second", "Two", "Again"], "no new answer, so the old one stays");
+        let restored = manager.get(&id).unwrap();
+        assert_eq!((restored.context_start, restored.context_summary.as_str()), (0, ""));
+        manager.update(&id, |session| session.messages[4].attachments[0].size_bytes = 10 * 1024 * 1024).unwrap();
+        let upload = serde_json::from_value(json!({"fileName":"more.txt","dataBase64":"bW9yZQ=="})).unwrap();
+        let latest = manager.get(&id).unwrap().messages[4].id.clone();
+        assert!(manager.send_with_attachments(None, id.clone(), "Again".into(),
+            AgentTarget::internal(endpoint.clone(), "test".into(), 8192), vec![upload], Some(latest)).unwrap_err().contains("10 MiB"));
+    }
     #[tokio::test]
     async fn cancelling_an_approval_never_executes_or_replays_the_operation() {
         let data = Temp::new();
@@ -7087,7 +7303,7 @@ for line in sys.stdin:
         let upload = serde_json::from_value(json!({"fileName":"input.png",
             "dataBase64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="})).unwrap();
         manager.send_with_attachments(None, chat.id.clone(), "Resize the image to 2×2 and attach it.".into(),
-            AgentTarget::internal(format!("http://{address}"), "fixture".into(), 32768), vec![upload]).unwrap();
+            AgentTarget::internal(format!("http://{address}"), "fixture".into(), 32768), vec![upload], None).unwrap();
         let saved = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let saved = manager.get(&chat.id).unwrap();

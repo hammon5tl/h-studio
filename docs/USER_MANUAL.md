@@ -476,6 +476,17 @@ menu to rename, move or permanently delete it. On the desktop, right-click
 opens the equivalent native OS menu. Catalog cards with a three-dot menu also
 support native right-click actions. Delete chat has no undo.
 
+Once the chat is idle, use the pencil below your latest message to edit it, or
+the circular arrow to regenerate the response, for example after selecting
+another model. The new answer replaces the previous one without an undo; if none
+arrives, for example because the model cannot load, the previous answer stays in
+the chat. Files attached to your message stay attached. Changes that tools made
+to files are not reverted. Image generation chats keep every prompt and image,
+so send a new prompt there instead.
+
+The time below a response is followed by its generation speed in tokens per
+second, when the provider reports it.
+
 Links in replies have an icon, accent color and underline: a globe for a website,
 a folder or file for a location on the host computer, and the relevant icon for
 an hStudio page or object. In desktop hChat, click an app reference to open its

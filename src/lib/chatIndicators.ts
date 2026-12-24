@@ -38,6 +38,8 @@ export function updateChatIndicators(sessions: AgentSession[]) {
     }
     retained[session.id] = entry;
   }
+  // This runs on a timer. Notify, and write to storage, only for real changes.
+  if (JSON.stringify([retained, next]) === JSON.stringify([entries, indicators])) return;
   entries = retained;
   indicators = next;
   publish();

@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { advanceRemoteChatSession, chatResponse, copyText, remoteChatCall, remoteChatLimitation } from "./remoteChatTransport";
+import { invoke } from "@tauri-apps/api/core";
+import { api } from "./bridge";
+import { advanceRemoteChatSession, chatResponse, copyText, enableRemoteChatTransport, remoteChatCall, remoteChatLimitation } from "./remoteChatTransport";
 
+vi.mock("@tauri-apps/api/core", () => ({invoke: vi.fn(), Channel: class {}}));
 afterEach(() => vi.unstubAllGlobals());
 describe("remote chat transport", () => {
   it("rejects desktop administration before making an HTTP request", async () => {
@@ -62,5 +65,16 @@ describe("remote chat transport", () => {
     await copyText("http://192.168.1.42:8084/chat");
     expect(field.value).toBe("http://192.168.1.42:8084/chat");
     expect(field.select).toHaveBeenCalledOnce(); expect(execCommand).toHaveBeenCalledWith("copy"); expect(field.remove).toHaveBeenCalledOnce();
+  });
+  it("names the turn to replace on the desktop and in the shared chat, and leaves other sends alone", async () => {
+    vi.stubGlobal("window", {__TAURI_INTERNALS__: {}});
+    await api.agentSend("chat", "Edited", undefined, "latest");
+    expect(invoke).toHaveBeenLastCalledWith("agent_send", {id: "chat", text: "Edited", replace: "latest"});
+    const fetch = vi.fn().mockImplementation(async () => new Response('"run"')); vi.stubGlobal("fetch", fetch);
+    enableRemoteChatTransport();
+    await api.agentSend("chat", "Edited", undefined, "latest");
+    await api.agentSend("chat", "Hello");
+    expect(fetch.mock.calls.map(call => call[1].body)).toEqual([
+      '{"id":"chat","text":"Edited","replace":"latest"}', '{"id":"chat","text":"Hello"}']);
   });
 });

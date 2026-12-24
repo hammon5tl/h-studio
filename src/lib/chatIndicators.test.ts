@@ -20,6 +20,13 @@ test("working becomes an unread result, read clears it, metadata edits do not re
   expect(aggregateChatIndicator({ a: "working", b: "error", c: "success" })).toBe("error");
   updateChatIndicators([]); expect(state()).toEqual({});
 });
+test("polling unchanged chats does not notify the interface again", async () => {
+  const { updateChatIndicators, useChatIndicators } = await import("./chatIndicators");
+  updateChatIndicators([session("running")]);
+  const shown = useChatIndicators();
+  updateChatIndicators([session("running")]);
+  expect(useChatIndicators()).toBe(shown);
+});
 test("user interruptions do not produce success or error badges", async () => {
   const module = await import("./chatIndicators");
   module.updateChatIndicators([session("running")]);
